@@ -1,1 +1,10 @@
 .worktrees/
+
+# Local configuration and runtime data
+config.yaml
+data/
+
+# Build and test output
+/apitrust
+/apitrust.exe
+coverage.out
