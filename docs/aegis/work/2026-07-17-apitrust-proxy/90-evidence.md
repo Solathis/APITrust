@@ -23,3 +23,14 @@ Evidence is appended after each reviewed task. This record is advisory and does 
 - Specification review: passed.
 - Code-quality review: passed.
 - Drift: aligned with approved Sections 5 and 8; rename is the visible commit point, and no alternate state owner or compatibility parser exists.
+
+## Task 3 - Trusted Client IP
+
+- Files: `internal/clientip/resolver.go`, `internal/clientip/resolver_test.go`.
+- Focused tests, race detector, and vet: passed.
+- Untrusted spoof, trusted-hop traversal, all-trusted chain, IPv4/IPv6/mapped address, and malformed header tests: passed.
+- Strict RFC 7239 and RFC 3986 recognized-parameter validation: passed.
+- Specification review: passed.
+- Code-quality review: passed.
+- Drift: aligned with approved Section 6; no permissive fallback or alternate trust resolver exists.
+- Residual nonblocking evidence gap: no fuzz target; resource bounding relies on the production HTTP server header limit.

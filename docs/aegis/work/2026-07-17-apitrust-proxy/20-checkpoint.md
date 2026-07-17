@@ -2,11 +2,11 @@
 
 ## Current State
 
-- Active task: Task 3, trusted client-IP resolution.
-- Completed tasks: Tasks 1 and 2.
-- Remaining tasks: Tasks 3 through 7.
+- Active task: Task 4, HTTP authentication and reverse proxying.
+- Completed tasks: Tasks 1 through 3.
+- Remaining tasks: Tasks 4 through 7.
 - Blockers: none.
-- Next step: commit reviewed Task 2, dispatch Task 3 implementer, then perform spec and quality reviews.
+- Next step: commit reviewed Task 3, dispatch Task 4 implementer, then perform spec and quality reviews.
 
 ## Evidence
 
@@ -19,14 +19,17 @@
 - Task 2: `go test -count=1 ./internal/state`, `go test -race -count=1 ./internal/state`, and `go vet ./internal/state` passed.
 - Task 2 specification review: passed after strict duplicate/case JSON rejection, canonical UTC timestamp enforcement, and active/expired restart evidence.
 - Task 2 quality review: passed after making rename the explicit visible commit point, preserving disk/memory consistency on post-commit durability errors, and adding staged filesystem failure and stronger concurrency tests.
+- Task 3: `go test -count=1 ./internal/clientip`, `go test -race -count=1 ./internal/clientip`, and `go vet ./internal/clientip` passed.
+- Task 3 specification review: passed after mapped-prefix boundary handling and strict RFC 7239 parameter/node grammar fixes.
+- Task 3 quality review: passed after replacing narrow DNS validation with RFC 3986 reg-name host validation.
 
 ## Drift Check
 
 - Scope: aligned.
 - Compatibility: aligned; no legacy surface.
-- New fallbacks or duplicate owners: none; state persistence has one owner and one explicit commit boundary.
+- New fallbacks or duplicate owners: none; forwarding identity remains wholly owned by `clientip.Resolver`.
 - Decision: `continue`.
 
 ## Resume State
 
-Re-read the approved design, implementation plan, and this checkpoint. Resume with Task 3 only; do not implement HTTP proxy or executable owners early.
+Re-read the approved design, implementation plan, and this checkpoint. Resume with Task 4 only; do not implement executable lifecycle early.
