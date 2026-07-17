@@ -1,0 +1,603 @@
+package proxy
+
+import (
+	"bytes"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"apitrust/internal/clientip"
+	"apitrust/internal/config"
+	"apitrust/internal/state"
+)
+
+type capturedRequest struct {
+	method, path, rawPath, query, host, body string
+	header                                   http.Header
+}
+
+func TestProxyPreservesAndFiltersRequest(t *testing.T) {
+	received := make(chan capturedRequest, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		received <- capturedRequest{r.Method, r.URL.Path, r.URL.RawPath, r.URL.RawQuery, r.Host, string(body), r.Header.Clone()}
+		w.Header().Set("X-Upstream", "yes")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("response"))
+	}))
+	defer upstream.Close()
+
+	h, _ := newTestHandler(t, upstream.URL+"/v1?base=a%2Fb&secret=base-secret&proxy=base-proxy", 1024, time.Second, map[string]string{"Authorization": "Bearer fixed", "X-Fixed": "configured"}, nil)
+	req := httptest.NewRequest(http.MethodPost, "http://attacker.invalid/proxy/chat%2Fpart/safe?account=alice&secret=correct-secret&proxy=main&z=a%2Fb", strings.NewReader("payload"))
+	req.RemoteAddr = "203.0.113.9:1234"
+	req.TLS = &tls.ConnectionState{}
+	req.Header.Set("Authorization", "Bearer client")
+	req.Header.Set("X-Fixed", "client")
+	req.Header.Set("X-Custom", "preserved")
+	req.Header.Set("Forwarded", "for=192.0.2.1")
+	req.Header.Set("X-Forwarded-For", "192.0.2.2")
+	req.Header.Set("X-Real-IP", "192.0.2.3")
+	req.Header.Set("X-Forwarded-Host", "spoofed.invalid")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated || w.Body.String() != "response" || w.Header().Get("X-Upstream") != "yes" {
+		t.Fatalf("response = %d %q headers=%v", w.Code, w.Body.String(), w.Header())
+	}
+	got := <-received
+	if got.method != http.MethodPost || got.body != "payload" || got.path != "/v1/chat/part/safe" || got.rawPath != "/v1/chat%2Fpart/safe" {
+		t.Fatalf("request preservation: %+v", got)
+	}
+	if got.host != strings.TrimPrefix(upstream.URL, "http://") {
+		t.Fatalf("host = %q", got.host)
+	}
+	query, err := jsonQuery(got.query)
+	if err != nil || query.Get("base") != "a/b" || query.Get("z") != "a/b" || query.Has("account") || query.Has("secret") || query.Has("proxy") {
+		t.Fatalf("query = %q parsed=%v err=%v", got.query, query, err)
+	}
+	if got.header.Get("Authorization") != "Bearer fixed" || got.header.Get("X-Fixed") != "configured" || got.header.Get("X-Custom") != "preserved" {
+		t.Fatalf("headers = %v", got.header)
+	}
+	if got.header.Get("X-Forwarded-For") != "203.0.113.9" || got.header.Get("X-Forwarded-Host") != "" || got.header.Get("X-Forwarded-Proto") != "https" || got.header.Get("Forwarded") != "" || got.header.Get("X-Real-IP") != "" {
+		t.Fatalf("forwarding headers = %v", got.header)
+	}
+}
+
+func TestRejectsDotSegmentsAfterOneDecode(t *testing.T) {
+	var calls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer upstream.Close()
+	h, _ := newTestHandler(t, upstream.URL+"/v1", 100, time.Second, nil, nil)
+	for _, path := range []string{
+		"/proxy/./x", "/proxy/../x", "/proxy/%2e/x", "/proxy/%2E/x",
+		"/proxy/%2e%2e/x", "/proxy/%2E%2e/x", "/proxy/x/%2e./y",
+	} {
+		t.Run(path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, validRequest(http.MethodGet, path, nil))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+			}
+		})
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("upstream calls=%d", calls.Load())
+	}
+}
+
+func TestClientAuthorizationPreservedWithoutFixedOverride(t *testing.T) {
+	received := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { received <- r.Header.Get("Authorization") }))
+	defer upstream.Close()
+	h, _ := newTestHandler(t, upstream.URL, 100, time.Second, nil, nil)
+	req := validRequest(http.MethodGet, "/proxy/", nil)
+	req.Header.Set("Authorization", "Bearer client")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || <-received != "Bearer client" {
+		t.Fatalf("status=%d authorization mismatch", w.Code)
+	}
+}
+
+func TestDeniedRequestsNeverCallUpstream(t *testing.T) {
+	var calls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer upstream.Close()
+	h, _ := newTestHandler(t, upstream.URL, 4, time.Second, nil, nil)
+
+	tests := []struct {
+		name, target, remote string
+		body                 io.Reader
+		length               int64
+		want                 int
+	}{
+		{"route", "/other?account=alice&secret=correct-secret&proxy=main", "203.0.113.1:1", nil, 0, 404},
+		{"missing", "/proxy/?account=alice&secret=correct-secret", "203.0.113.1:1", nil, 0, 400},
+		{"duplicate encoded", "/proxy/?account=alice&%61ccount=bob&secret=correct-secret&proxy=main", "203.0.113.1:1", nil, 0, 400},
+		{"unknown account", "/proxy/?account=nobody&secret=correct-secret&proxy=missing", "203.0.113.1:1", nil, 0, 401},
+		{"wrong secret", "/proxy/?account=alice&secret=wrong&proxy=missing", "203.0.113.1:1", nil, 0, 401},
+		{"unknown proxy", "/proxy/?account=alice&secret=correct-secret&proxy=missing", "203.0.113.1:1", nil, 0, 404},
+		{"forbidden proxy", "/proxy/?account=alice&secret=correct-secret&proxy=other", "203.0.113.1:1", nil, 0, 403},
+		{"known oversized", "/proxy/?account=alice&secret=correct-secret&proxy=main", "203.0.113.1:1", strings.NewReader("12345"), 5, 413},
+		{"chunked oversized", "/proxy/?account=alice&secret=correct-secret&proxy=main", "203.0.113.1:1", strings.NewReader("12345"), -1, 413},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, test.target, test.body)
+			req.RemoteAddr, req.ContentLength = test.remote, test.length
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != test.want || (test.want != 404 || test.name != "route") && w.Header().Get("Content-Type") != "application/json" {
+				t.Fatalf("response = %d %q %v", w.Code, w.Body.String(), w.Header())
+			}
+		})
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("upstream calls = %d", calls.Load())
+	}
+}
+
+func TestProcessingPrecedenceAndOversizeDoesNotBind(t *testing.T) {
+	var calls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer upstream.Close()
+	h, _ := newTestHandler(t, upstream.URL, 4, time.Second, nil, nil, []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")})
+
+	request := func(secret, forwarded, remote, body string, length int64) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/proxy/?account=alice&secret="+secret+"&proxy=main", strings.NewReader(body))
+		req.RemoteAddr, req.ContentLength = remote, length
+		if forwarded != "" {
+			req.Header.Set("Forwarded", forwarded)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	if got := request("wrong", "", "203.0.113.1:1", "12345", 5); got.Code != 401 {
+		t.Fatalf("unauthenticated oversized=%d", got.Code)
+	}
+	if got := request("wrong", "for=unknown", "127.0.0.1:1", "12345", 5); got.Code != 400 {
+		t.Fatalf("malformed forwarding precedence=%d", got.Code)
+	}
+	if got := request("correct-secret", "", "203.0.113.1:1", "12345", -1); got.Code != 413 {
+		t.Fatalf("authenticated oversized=%d", got.Code)
+	}
+	if got := request("correct-secret", "", "203.0.113.2:1", "ok", 2); got.Code != 200 {
+		t.Fatalf("oversized request bound state: %d %s", got.Code, got.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls=%d", calls.Load())
+	}
+}
+
+func TestConcurrentRequestBudgetFailsClosedAndReleases(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	var calls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path == "/hold" {
+			entered <- struct{}{}
+			<-release
+		}
+	}))
+	defer upstream.Close()
+	h, _ := newTestHandlerWithCapacity(t, upstream.URL, 100, time.Second, nil, nil, 1, nil)
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, validRequest(http.MethodGet, "/proxy/hold", nil))
+		firstDone <- w
+	}()
+	<-entered
+
+	excessBody := io.NopCloser(strings.NewReader("untouched"))
+	excess := httptest.NewRequest(http.MethodPost, "/proxy/excess?account=bob&secret=bob-secret&proxy=other", excessBody)
+	excess.RemoteAddr = "198.51.100.2:1"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, excess)
+	remaining, err := io.ReadAll(excess.Body)
+	if w.Code != http.StatusServiceUnavailable || string(remaining) != "untouched" || err != nil || calls.Load() != 1 {
+		t.Fatalf("overload status=%d body=%q unread=%q err=%v calls=%d", w.Code, w.Body.String(), remaining, err, calls.Load())
+	}
+	if w.Header().Get("Content-Type") != "application/json" || !strings.Contains(w.Body.String(), `"service_unavailable"`) {
+		t.Fatalf("overload response=%q headers=%v", w.Body.String(), w.Header())
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	if first := <-firstDone; first.Code != http.StatusOK {
+		t.Fatalf("first status=%d body=%q", first.Code, first.Body.String())
+	}
+
+	// A different IP can create bob/other's first binding, proving overload did
+	// not mutate that key, and the upstream call proves capacity was released.
+	after := httptest.NewRequest(http.MethodGet, "/proxy/after?account=bob&secret=bob-secret&proxy=other", nil)
+	after.RemoteAddr = "198.51.100.3:1"
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, after)
+	if w.Code != http.StatusOK || calls.Load() != 2 {
+		t.Fatalf("after release status=%d body=%q calls=%d", w.Code, w.Body.String(), calls.Load())
+	}
+}
+
+func TestTrustedForwardingAndIPLock(t *testing.T) {
+	var calls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer upstream.Close()
+	h, _ := newTestHandler(t, upstream.URL, 100, time.Second, nil, nil, []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")})
+
+	first := validRequest(http.MethodGet, "/proxy/", nil)
+	first.RemoteAddr = "127.0.0.1:1"
+	first.Header.Set("X-Forwarded-For", "198.51.100.1")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, first)
+	if w.Code != 200 {
+		t.Fatalf("first = %d %s", w.Code, w.Body.String())
+	}
+
+	locked := validRequest(http.MethodGet, "/proxy/", nil)
+	locked.RemoteAddr = "127.0.0.1:1"
+	locked.Header.Set("X-Forwarded-For", "198.51.100.2")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, locked)
+	if w.Code != 403 || w.Header().Get("Retry-After") == "" || !strings.Contains(w.Body.String(), `"retry_after_seconds"`) || calls.Load() != 1 {
+		t.Fatalf("locked = %d %q headers=%v calls=%d", w.Code, w.Body.String(), w.Header(), calls.Load())
+	}
+
+	malformed := validRequest(http.MethodGet, "/proxy/", nil)
+	malformed.RemoteAddr = "127.0.0.1:1"
+	malformed.Header.Set("Forwarded", "for=unknown")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, malformed)
+	if w.Code != 400 || calls.Load() != 1 {
+		t.Fatalf("malformed = %d calls=%d", w.Code, calls.Load())
+	}
+}
+
+func TestStatePersistenceFailureIsSanitizedAndFailClosed(t *testing.T) {
+	var calls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer upstream.Close()
+	h, store := newTestHandler(t, upstream.URL, 100, time.Second, nil, nil)
+	if err := os.Mkdir(store.path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, validRequest(http.MethodGet, "/proxy/", nil))
+	if w.Code != 500 || calls.Load() != 0 || !strings.Contains(w.Body.String(), `"internal_error"`) {
+		t.Fatalf("response=%d %q calls=%d", w.Code, w.Body.String(), calls.Load())
+	}
+	for _, forbidden := range []string{"state.json", "replace state", "temporary"} {
+		if strings.Contains(w.Body.String(), forbidden) {
+			t.Fatalf("error exposed %q: %s", forbidden, w.Body.String())
+		}
+	}
+}
+
+func TestHealthContract(t *testing.T) {
+	h, _ := newTestHandler(t, "http://127.0.0.1:1", 100, time.Second, nil, nil)
+	for _, test := range []struct {
+		method string
+		want   int
+	}{{http.MethodGet, 200}, {http.MethodPost, 405}} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(test.method, "/healthz", nil))
+		if w.Code != test.want {
+			t.Fatalf("%s health = %d", test.method, w.Code)
+		}
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz/", nil))
+	if w.Code != 404 {
+		t.Fatalf("non-exact health = %d", w.Code)
+	}
+}
+
+func TestUpstreamFailureAndTimeout(t *testing.T) {
+	t.Run("failure", func(t *testing.T) {
+		h, _ := newTestHandler(t, "http://127.0.0.1:1", 100, time.Second, nil, nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, validRequest(http.MethodGet, "/proxy/", nil))
+		if w.Code != 502 || !strings.Contains(w.Body.String(), `"bad_gateway"`) {
+			t.Fatalf("response = %d %q", w.Code, w.Body.String())
+		}
+	})
+	t.Run("timeout", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(150 * time.Millisecond)
+			_, _ = w.Write([]byte("late"))
+		}))
+		defer upstream.Close()
+		h, _ := newTestHandler(t, upstream.URL, 100, 30*time.Millisecond, nil, nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, validRequest(http.MethodGet, "/proxy/", nil))
+		if w.Code != 504 || !strings.Contains(w.Body.String(), `"gateway_timeout"`) {
+			t.Fatalf("response = %d %q", w.Code, w.Body.String())
+		}
+	})
+	t.Run("post-header timeout truncates committed stream", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "11")
+			_, _ = w.Write([]byte("first"))
+			w.(http.Flusher).Flush()
+			time.Sleep(150 * time.Millisecond)
+			_, _ = w.Write([]byte("second"))
+		}))
+		defer upstream.Close()
+		h, _ := newTestHandler(t, upstream.URL, 100, 30*time.Millisecond, nil, nil)
+		server := httptest.NewServer(h)
+		defer server.Close()
+
+		response, err := http.Get(server.URL + "/proxy/?account=alice&secret=correct-secret&proxy=main")
+		if err != nil {
+			t.Fatalf("get committed response: %v", err)
+		}
+		defer response.Body.Close()
+		body, readErr := io.ReadAll(response.Body)
+		if response.StatusCode != http.StatusOK || string(body) != "first" || readErr == nil {
+			t.Fatalf("status=%d body=%q readErr=%v", response.StatusCode, body, readErr)
+		}
+		if strings.Contains(string(body), "gateway_timeout") || strings.Contains(string(body), "bad_gateway") {
+			t.Fatalf("committed stream contains rewritten error: %q", body)
+		}
+	})
+}
+
+func TestStreamingResponseAndLogRedaction(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		_, _ = w.Write([]byte("first"))
+		flusher.Flush()
+		time.Sleep(20 * time.Millisecond)
+		_, _ = w.Write([]byte("second"))
+	}))
+	defer upstream.Close()
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	h, _ := newTestHandler(t, upstream.URL, 100, time.Second, map[string]string{"X-Key": "fixed-top-secret"}, logger)
+	req := validRequest(http.MethodPost, "/proxy/stream?ordinary=value", strings.NewReader("body-top-secret"))
+	req.URL.RawQuery += "&note=query-top-secret"
+	req.Header.Set("X-Request-ID", "correct-secret")
+	req.Header.Set("X-Cross-Field", "fixed-top-secret")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 || w.Body.String() != "firstsecond" {
+		t.Fatalf("response = %d %q", w.Code, w.Body.String())
+	}
+	text := logs.String()
+	for _, forbidden := range []string{"correct-secret", "fixed-top-secret", "body-top-secret", "query-top-secret", "ordinary=value", "/proxy/stream"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("logs contain %q: %s", forbidden, text)
+		}
+	}
+	for _, expected := range []string{`"account":"alice"`, `"proxy":"main"`, `"decision":"allowed"`} {
+		if !strings.Contains(text, expected) {
+			t.Fatalf("logs missing %q: %s", expected, text)
+		}
+	}
+}
+
+func TestBoundedReadRestoresInboundBody(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer upstream.Close()
+	h, _ := newTestHandler(t, upstream.URL, 100, time.Second, nil, nil)
+	req := validRequest(http.MethodPost, "/proxy/", strings.NewReader("reusable"))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	remaining, err := io.ReadAll(req.Body)
+	if err != nil || string(remaining) != "reusable" {
+		t.Fatalf("inbound body=%q err=%v", remaining, err)
+	}
+}
+
+func TestOversizedBoundedReadRestoresInboundBody(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("oversized request reached upstream")
+	}))
+	defer upstream.Close()
+	h, _ := newTestHandler(t, upstream.URL, 4, time.Second, nil, nil)
+	req := validRequest(http.MethodPost, "/proxy/", strings.NewReader("oversized"))
+	req.ContentLength = -1
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	remaining, err := io.ReadAll(req.Body)
+	if w.Code != http.StatusRequestEntityTooLarge || err != nil || string(remaining) != "oversized" {
+		t.Fatalf("status=%d inbound body=%q err=%v", w.Code, remaining, err)
+	}
+}
+
+type informationalWriter struct {
+	header   http.Header
+	statuses []int
+	body     bytes.Buffer
+}
+
+func (w *informationalWriter) Header() http.Header            { return w.header }
+func (w *informationalWriter) WriteHeader(status int)         { w.statuses = append(w.statuses, status) }
+func (w *informationalWriter) Write(data []byte) (int, error) { return w.body.Write(data) }
+
+func TestResponseRecorderInformationalIsNotFinal(t *testing.T) {
+	underlying := &informationalWriter{header: make(http.Header)}
+	recorder := &responseRecorder{ResponseWriter: underlying, status: http.StatusOK}
+	recorder.WriteHeader(http.StatusEarlyHints)
+	recorder.WriteHeader(http.StatusCreated)
+	if fmt.Sprint(underlying.statuses) != "[103 201]" || recorder.status != 201 || !recorder.wroteHeader {
+		t.Fatalf("statuses=%v recorder=%+v", underlying.statuses, recorder)
+	}
+}
+
+func TestResponseRecorderSwitchingProtocolsIsFinal(t *testing.T) {
+	underlying := &informationalWriter{header: make(http.Header)}
+	recorder := &responseRecorder{ResponseWriter: underlying, status: http.StatusOK}
+	recorder.WriteHeader(http.StatusSwitchingProtocols)
+	recorder.WriteHeader(http.StatusOK)
+	if fmt.Sprint(underlying.statuses) != "[101]" || recorder.status != http.StatusSwitchingProtocols || !recorder.wroteHeader {
+		t.Fatalf("statuses=%v recorder=%+v", underlying.statuses, recorder)
+	}
+}
+
+func TestResponseRecorderUnwrap(t *testing.T) {
+	underlying := httptest.NewRecorder()
+	recorder := &responseRecorder{ResponseWriter: underlying}
+	if recorder.Unwrap() != underlying {
+		t.Fatal("Unwrap did not return underlying writer")
+	}
+}
+
+func TestCachedReverseProxyConcurrentRequestsDoNotContaminate(t *testing.T) {
+	const requests = 24
+	type seenRequest struct{ path, query, body string }
+	seen := make(chan seenRequest, requests)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen <- seenRequest{r.URL.EscapedPath(), r.URL.Query().Get("value"), string(body)}
+	}))
+	defer upstream.Close()
+	h, _ := newTestHandlerWithCapacity(t, upstream.URL+"/base", 100, time.Second, nil, nil, requests, nil)
+
+	start := make(chan struct{})
+	done := make(chan int, requests)
+	for i := 0; i < requests; i++ {
+		go func(i int) {
+			<-start
+			value := fmt.Sprintf("item-%02d", i)
+			req := validRequest(http.MethodPost, "/proxy/"+value+"%2Fpart?value="+value, strings.NewReader(value))
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			done <- w.Code
+		}(i)
+	}
+	close(start)
+	for i := 0; i < requests; i++ {
+		if status := <-done; status != http.StatusOK {
+			t.Fatalf("concurrent status=%d", status)
+		}
+	}
+	got := make(map[string]seenRequest, requests)
+	for i := 0; i < requests; i++ {
+		current := <-seen
+		got[current.query] = current
+	}
+	for i := 0; i < requests; i++ {
+		value := fmt.Sprintf("item-%02d", i)
+		current := got[value]
+		if current.path != "/base/"+value+"%2Fpart" || current.body != value {
+			t.Fatalf("request %q contaminated: %+v", value, current)
+		}
+	}
+}
+
+type testStore struct {
+	store *state.Store
+	path  string
+}
+
+func newTestHandler(t *testing.T, baseURL string, maxBody int64, timeout time.Duration, headers map[string]string, logger *slog.Logger, trusted ...[]netip.Prefix) (*Handler, *testStore) {
+	t.Helper()
+	var prefixes []netip.Prefix
+	if len(trusted) != 0 {
+		prefixes = trusted[0]
+	}
+	return newTestHandlerWithCapacity(t, baseURL, maxBody, timeout, headers, logger, 32, prefixes)
+}
+
+func newTestHandlerWithCapacity(t *testing.T, baseURL string, maxBody int64, timeout time.Duration, headers map[string]string, logger *slog.Logger, maxConcurrent int, trusted []netip.Prefix) (*Handler, *testStore) {
+	t.Helper()
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	headerYAML := "    headers: {}\n"
+	if len(headers) != 0 {
+		headerYAML = "    headers:\n"
+	}
+	for name, value := range headers {
+		headerYAML += fmt.Sprintf("      %s: %q\n", name, value)
+	}
+	configText := fmt.Sprintf(`version: 1
+server:
+  proxy_prefix: /proxy/
+  state_file: state.json
+  lock_duration: 1h
+  max_body_bytes: %d
+  max_concurrent_requests: %d
+  upstream_timeout: %s
+  response_header_timeout: %s
+accounts:
+  - id: alice
+    secret_env: TEST_ACCOUNT_SECRET
+    allowed_proxies: [main]
+  - id: bob
+    secret_env: TEST_BOB_SECRET
+    allowed_proxies: [other]
+proxies:
+  - id: main
+    base_url: %q
+%s  - id: other
+    base_url: %q
+`, maxBody, maxConcurrent, timeout, timeout, baseURL, headerYAML, baseURL)
+	t.Setenv("TEST_ACCOUNT_SECRET", "correct-secret")
+	t.Setenv("TEST_BOB_SECRET", "bob-secret")
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(configText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("load config: %v\n%s", err, configText)
+	}
+	resolver, err := clientip.New(trusted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dir, "state.json")
+	store, err := state.Open(statePath, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(cfg, resolver, store, logger, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, &testStore{store: store, path: statePath}
+}
+
+func validRequest(method, path string, body io.Reader) *http.Request {
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+	req := httptest.NewRequest(method, path+separator+"account=alice&secret=correct-secret&proxy=main", body)
+	req.RemoteAddr = "203.0.113.9:1234"
+	return req
+}
+
+func jsonQuery(raw string) (values queryValues, err error) {
+	parsed, err := url.ParseQuery(raw)
+	return queryValues(parsed), err
+}
+
+type queryValues map[string][]string
+
+func (v queryValues) Get(key string) string {
+	if len(v[key]) == 0 {
+		return ""
+	}
+	return v[key][0]
+}
+func (v queryValues) Has(key string) bool { _, ok := v[key]; return ok }

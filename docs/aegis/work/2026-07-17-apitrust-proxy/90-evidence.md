@@ -34,3 +34,14 @@ Evidence is appended after each reviewed task. This record is advisory and does 
 - Code-quality review: passed.
 - Drift: aligned with approved Section 6; no permissive fallback or alternate trust resolver exists.
 - Residual nonblocking evidence gap: no fuzz target; resource bounding relies on the production HTTP server header limit.
+
+## Task 4 - Authenticated Reverse Proxy
+
+- Files: `internal/proxy/handler.go`, `internal/proxy/reverse_proxy.go`, `internal/proxy/handler_test.go`; bounded config additions in `internal/config` and `config.example.yaml`.
+- Full tests, race detector, and vet: passed.
+- Denial paths make no upstream call; oversized and overload paths do not bind state: passed.
+- Path/query/control filtering, fixed-header precedence, regenerated forwarding identity, body limits, streaming, timeout, and logging tests: passed.
+- Specification review: passed against the clarified streaming timeout contract.
+- Code-quality review: passed.
+- Drift: aligned; no request-controlled upstream authority, Host promotion, managed-header override, or duplicate state/auth owner.
+- Residual nonblocking cleanup: remove unused `dispatch.host`; concurrent cached-proxy test could use a stronger upstream overlap barrier.

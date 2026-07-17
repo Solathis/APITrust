@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -26,6 +27,7 @@ const (
 	defaultUpstreamTimeout             = "60s"
 	defaultResponseHeaderTimeout       = "15s"
 	defaultShutdownTimeout             = "10s"
+	defaultMaxConcurrentRequests       = 32
 )
 
 var envReference = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -34,6 +36,8 @@ var forbiddenHeaders = map[string]struct{}{
 	"connection": {}, "host": {}, "keep-alive": {}, "proxy-authenticate": {},
 	"proxy-authorization": {}, "proxy-connection": {}, "te": {}, "trailer": {},
 	"transfer-encoding": {}, "upgrade": {},
+	"forwarded": {}, "x-forwarded-for": {}, "x-real-ip": {},
+	"x-forwarded-host": {}, "x-forwarded-proto": {},
 }
 
 // Config is the immutable, compiled runtime configuration returned by Load.
@@ -52,6 +56,7 @@ type ServerConfig struct {
 	stateFile             string
 	lockDuration          time.Duration
 	maxBodyBytes          int64
+	maxConcurrentRequests int
 	upstreamTimeout       time.Duration
 	responseHeaderTimeout time.Duration
 	shutdownTimeout       time.Duration
@@ -88,6 +93,7 @@ type diskServer struct {
 	StateFile             string         `yaml:"state_file"`
 	LockDuration          string         `yaml:"lock_duration"`
 	MaxBodyBytes          int64          `yaml:"max_body_bytes"`
+	MaxConcurrentRequests int            `yaml:"max_concurrent_requests"`
 	UpstreamTimeout       string         `yaml:"upstream_timeout"`
 	ResponseHeaderTimeout string         `yaml:"response_header_timeout"`
 	ShutdownTimeout       string         `yaml:"shutdown_timeout"`
@@ -158,7 +164,8 @@ func defaultDiskConfig() diskConfig {
 	return diskConfig{Server: diskServer{
 		Listen: defaultListen, ProxyPrefix: defaultProxyPrefix, StateFile: defaultStateFile,
 		LockDuration: defaultLockDuration, MaxBodyBytes: defaultMaxBodyBytes,
-		UpstreamTimeout: defaultUpstreamTimeout, ResponseHeaderTimeout: defaultResponseHeaderTimeout,
+		MaxConcurrentRequests: defaultMaxConcurrentRequests,
+		UpstreamTimeout:       defaultUpstreamTimeout, ResponseHeaderTimeout: defaultResponseHeaderTimeout,
 		ShutdownTimeout: defaultShutdownTimeout,
 		Parameters:      diskParameters{Account: "account", Secret: "secret", Proxy: "proxy"},
 	}}
@@ -221,8 +228,11 @@ func compileServer(raw diskServer) (ServerConfig, error) {
 	if err := validateProxyPrefix(raw.ProxyPrefix); err != nil {
 		return ServerConfig{}, err
 	}
-	if raw.MaxBodyBytes <= 0 {
-		return ServerConfig{}, errors.New("server max_body_bytes must be positive")
+	if raw.MaxBodyBytes <= 0 || raw.MaxBodyBytes > math.MaxInt64-1 {
+		return ServerConfig{}, errors.New("server max_body_bytes must be positive and at most MaxInt64-1")
+	}
+	if raw.MaxConcurrentRequests <= 0 {
+		return ServerConfig{}, errors.New("server max_concurrent_requests must be positive")
 	}
 	params := []string{raw.Parameters.Account, raw.Parameters.Secret, raw.Parameters.Proxy}
 	seen := make(map[string]struct{}, len(params))
@@ -236,7 +246,8 @@ func compileServer(raw diskServer) (ServerConfig, error) {
 		seen[name] = struct{}{}
 	}
 	s := ServerConfig{listen: raw.Listen, proxyPrefix: raw.ProxyPrefix, stateFile: raw.StateFile, maxBodyBytes: raw.MaxBodyBytes,
-		parameters: ParameterConfig{account: params[0], secret: params[1], proxy: params[2]}}
+		maxConcurrentRequests: raw.MaxConcurrentRequests,
+		parameters:            ParameterConfig{account: params[0], secret: params[1], proxy: params[2]}}
 	var err error
 	if s.lockDuration, err = positiveDuration("lock_duration", raw.LockDuration); err != nil {
 		return ServerConfig{}, err
@@ -434,6 +445,7 @@ func (s ServerConfig) ProxyPrefix() string                  { return s.proxyPref
 func (s ServerConfig) StateFile() string                    { return s.stateFile }
 func (s ServerConfig) LockDuration() time.Duration          { return s.lockDuration }
 func (s ServerConfig) MaxBodyBytes() int64                  { return s.maxBodyBytes }
+func (s ServerConfig) MaxConcurrentRequests() int           { return s.maxConcurrentRequests }
 func (s ServerConfig) UpstreamTimeout() time.Duration       { return s.upstreamTimeout }
 func (s ServerConfig) ResponseHeaderTimeout() time.Duration { return s.responseHeaderTimeout }
 func (s ServerConfig) ShutdownTimeout() time.Duration       { return s.shutdownTimeout }

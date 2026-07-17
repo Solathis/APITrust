@@ -2,11 +2,11 @@
 
 ## Current State
 
-- Active task: Task 4, HTTP authentication and reverse proxying.
-- Completed tasks: Tasks 1 through 3.
-- Remaining tasks: Tasks 4 through 7.
+- Active task: Task 5, executable and lifecycle wiring.
+- Completed tasks: Tasks 1 through 4.
+- Remaining tasks: Tasks 5 through 7.
 - Blockers: none.
-- Next step: commit reviewed Task 3, dispatch Task 4 implementer, then perform spec and quality reviews.
+- Next step: commit reviewed Task 4 and approved spec clarifications, then dispatch Task 5 implementer.
 
 ## Evidence
 
@@ -22,14 +22,18 @@
 - Task 3: `go test -count=1 ./internal/clientip`, `go test -race -count=1 ./internal/clientip`, and `go vet ./internal/clientip` passed.
 - Task 3 specification review: passed after mapped-prefix boundary handling and strict RFC 7239 parameter/node grammar fixes.
 - Task 3 quality review: passed after replacing narrow DNS validation with RFC 3986 reg-name host validation.
+- Task 4: `go test -count=1 ./...`, `go test -race -count=1 ./...`, and `go vet ./...` passed.
+- Task 4 specification review: passed after path confinement, processing-order, base-query filtering, request-ID, forwarding metadata, body restoration, informational response, and streaming timeout fixes.
+- Task 4 quality review: passed after adding a configured global request budget, removing untrusted Host promotion, and reserving proxy-managed forwarding headers.
+- Approved clarification: pre-header timeout returns `504`; post-header timeout truncates the committed stream. Concurrent proxy capacity defaults to 32 and overload fails before body read or binding.
 
 ## Drift Check
 
 - Scope: aligned.
 - Compatibility: aligned; no legacy surface.
-- New fallbacks or duplicate owners: none; forwarding identity remains wholly owned by `clientip.Resolver`.
+- New fallbacks or duplicate owners: none; HTTP orchestration delegates config, identity, and state decisions to their canonical owners.
 - Decision: `continue`.
 
 ## Resume State
 
-Re-read the approved design, implementation plan, and this checkpoint. Resume with Task 4 only; do not implement executable lifecycle early.
+Re-read the approved design, implementation plan, and this checkpoint. Resume with Task 5 only; do not expand documentation or release scope early.

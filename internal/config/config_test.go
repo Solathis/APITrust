@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,7 @@ server:
   state_file: "state.json"
   lock_duration: "31m"
   max_body_bytes: 1234
+  max_concurrent_requests: 7
   upstream_timeout: "61s"
   response_header_timeout: "16s"
   shutdown_timeout: "11s"
@@ -44,7 +46,7 @@ func TestLoadValid(t *testing.T) {
 	}
 
 	server := cfg.Server()
-	if cfg.Version() != 1 || server.LockDuration() != 31*time.Minute {
+	if cfg.Version() != 1 || server.LockDuration() != 31*time.Minute || server.MaxConcurrentRequests() != 7 {
 		t.Fatalf("unexpected compiled config: version=%d lock=%v", cfg.Version(), server.LockDuration())
 	}
 	if len(server.TrustedPrefixes()) != 2 {
@@ -88,7 +90,7 @@ proxies:
 	if server.Listen() != ":8080" || server.ProxyPrefix() != "/proxy/" || server.StateFile() != "data/state.json" {
 		t.Fatalf("defaults not applied: %+v", server)
 	}
-	if server.MaxBodyBytes() != 10*1024*1024 || server.LockDuration() != 30*time.Minute {
+	if server.MaxBodyBytes() != 10*1024*1024 || server.MaxConcurrentRequests() != 32 || server.LockDuration() != 30*time.Minute {
 		t.Fatal("limit or duration defaults not applied")
 	}
 	parameters := server.Parameters()
@@ -129,6 +131,9 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{"empty state file", `state_file: "state.json"`, `state_file: " "`},
 		{"zero body limit", `max_body_bytes: 1234`, `max_body_bytes: 0`},
 		{"negative body limit", `max_body_bytes: 1234`, `max_body_bytes: -1`},
+		{"body limit overflow guard", `max_body_bytes: 1234`, fmt.Sprintf(`max_body_bytes: %d`, int64(math.MaxInt64))},
+		{"zero concurrent requests", `max_concurrent_requests: 7`, `max_concurrent_requests: 0`},
+		{"negative concurrent requests", `max_concurrent_requests: 7`, `max_concurrent_requests: -1`},
 		{"invalid lock duration", `lock_duration: "31m"`, `lock_duration: "later"`},
 		{"zero lock duration", `lock_duration: "31m"`, `lock_duration: "0s"`},
 		{"zero upstream timeout", `upstream_timeout: "61s"`, `upstream_timeout: "0s"`},
@@ -147,6 +152,11 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{"invalid header token", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `"Bad Header": "value"`},
 		{"host header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `Host: "evil.example"`},
 		{"hop by hop header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `Connection: "close"`},
+		{"managed forwarded header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `fOrWaRdEd: "for=192.0.2.1"`},
+		{"managed xff header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `x-forwarded-for: "192.0.2.1"`},
+		{"managed real ip header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `X-Real-IP: "192.0.2.1"`},
+		{"managed forwarded host header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `X-Forwarded-Host: "evil.example"`},
+		{"managed forwarded proto header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `X-Forwarded-Proto: "https"`},
 		{"invalid header value", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `Authorization: "bad\r\nvalue"`},
 		{"unknown field", `listen: ":9090"`, "listen: \":9090\"\n  mystery: true"},
 	}

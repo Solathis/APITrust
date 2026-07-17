@@ -71,6 +71,7 @@ server:
   state_file: "data/state.json"
   lock_duration: "30m"
   max_body_bytes: 10485760
+  max_concurrent_requests: 32
   upstream_timeout: "60s"
   response_header_timeout: "15s"
   shutdown_timeout: "10s"
@@ -173,7 +174,8 @@ Concurrent checks and updates are one critical operation. Two different IPs raci
 - Do not automatically follow upstream redirects inside the proxy.
 - Stream upstream responses where possible rather than buffering entire bodies.
 - Enforce the configured maximum request body size.
-- Enforce response-header and whole-request upstream timeouts.
+- Enforce a process-wide concurrent proxy-request budget, defaulting to 32. Acquire capacity after authentication and proxy authorization but before reading the body or binding the IP. If capacity is unavailable, return `503` without reading the body, changing lock state, or calling upstream; release capacity when dispatch finishes.
+- Enforce response-header and whole-request upstream timeouts. A timeout before response headers are committed returns `504`. If the total timeout expires after a streaming response has started, terminate the stream; HTTP cannot replace the already committed status with `504`, and the client must treat the truncated response as failed.
 
 The upstream target comes exclusively from the selected validated proxy configuration. No query parameter, header, or request body can override its scheme or authority.
 
@@ -199,6 +201,7 @@ Expected statuses:
 - `502`: upstream connection or protocol failure.
 - `504`: upstream timeout.
 - `500`: state persistence failure or unexpected internal failure.
+- `503`: the process-wide concurrent proxy-request budget is exhausted.
 
 Internal errors do not expose filesystem paths, credentials, upstream secrets, or raw Go errors.
 
@@ -241,10 +244,11 @@ Automated tests must demonstrate:
 11. Trusted multi-hop proxy chains resolve the first untrusted client correctly for IPv4 and IPv6.
 12. Authentication control parameters are absent upstream while ordinary query parameters remain.
 13. Path prefixes, escaped paths, methods, request bodies, response streaming, headers, and configured header precedence are preserved as specified.
-14. Upstream failure, timeout, and oversized bodies map to the expected statuses.
+14. Upstream failure, pre-header timeout, and oversized bodies map to the expected statuses; a post-header streaming timeout terminates the stream without claiming that the committed status changed to `504`.
 15. Logs and error bodies contain none of the configured or supplied secrets.
 16. Invalid configuration and malformed state fail startup.
 17. `go test ./...`, `go vet ./...`, and a race-enabled state/concurrency test pass.
+18. Concurrent proxy requests cannot exceed the configured process-wide budget; an excess request returns `503` without body buffering, IP binding, or an upstream call, and capacity is released after completed and failed dispatches.
 
 ## 14. Compatibility and Evolution
 
