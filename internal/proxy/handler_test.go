@@ -2,7 +2,9 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -46,11 +48,22 @@ func TestProxyPreservesAndFiltersRequest(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer client")
 	req.Header.Set("X-Fixed", "client")
 	req.Header.Set("X-Custom", "preserved")
+	req.Header.Set("Connection", "X-Hop-By-Hop")
+	req.Header.Set("X-Hop-By-Hop", "remove-me")
+	req.Header.Set("Keep-Alive", "timeout=5")
+	req.Header.Set("Proxy-Connection", "keep-alive")
+	req.Header.Set("TE", "gzip")
+	req.Header.Set("Trailer", "X-Trailer")
+	req.Header.Set("Upgrade", "example")
 	req.Header.Set("Forwarded", "for=192.0.2.1")
 	req.Header.Set("X-Forwarded-For", "192.0.2.2")
 	req.Header.Set("X-Real-IP", "192.0.2.3")
 	req.Header.Set("X-Forwarded-Host", "spoofed.invalid")
 	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Port", "443")
+	req.Header.Set("X-Forwarded-Prefix", "/spoofed")
+	req.Header.Set("X-Forwarded-Server", "spoofed.invalid")
+	req.Header["x-FoRwArDeD-Custom"] = []string{"spoofed"}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusCreated || w.Body.String() != "response" || w.Header().Get("X-Upstream") != "yes" {
@@ -70,7 +83,12 @@ func TestProxyPreservesAndFiltersRequest(t *testing.T) {
 	if got.header.Get("Authorization") != "Bearer fixed" || got.header.Get("X-Fixed") != "configured" || got.header.Get("X-Custom") != "preserved" {
 		t.Fatalf("headers = %v", got.header)
 	}
-	if got.header.Get("X-Forwarded-For") != "203.0.113.9" || got.header.Get("X-Forwarded-Host") != "" || got.header.Get("X-Forwarded-Proto") != "https" || got.header.Get("Forwarded") != "" || got.header.Get("X-Real-IP") != "" {
+	for _, name := range []string{"Connection", "X-Hop-By-Hop", "Keep-Alive", "Proxy-Connection", "TE", "Trailer", "Transfer-Encoding", "Upgrade"} {
+		if got.header.Get(name) != "" {
+			t.Errorf("hop-by-hop header %q reached upstream: %q", name, got.header.Get(name))
+		}
+	}
+	if got.header.Get("X-Forwarded-For") != "203.0.113.9" || got.header.Get("X-Forwarded-Host") != "" || got.header.Get("X-Forwarded-Proto") != "https" || got.header.Get("Forwarded") != "" || got.header.Get("X-Real-IP") != "" || got.header.Get("X-Forwarded-Port") != "" || got.header.Get("X-Forwarded-Prefix") != "" || got.header.Get("X-Forwarded-Server") != "" || got.header.Get("X-Forwarded-Custom") != "" {
 		t.Fatalf("forwarding headers = %v", got.header)
 	}
 }
@@ -137,6 +155,8 @@ func TestDeniedRequestsNeverCallUpstream(t *testing.T) {
 		{"route", "/other?account=alice&secret=correct-secret&proxy=main", "203.0.113.1:1", nil, 0, 404},
 		{"missing", "/proxy/?account=alice&secret=correct-secret", "203.0.113.1:1", nil, 0, 400},
 		{"duplicate encoded", "/proxy/?account=alice&%61ccount=bob&secret=correct-secret&proxy=main", "203.0.113.1:1", nil, 0, 400},
+		{"duplicate secret", "/proxy/?account=alice&secret=correct-secret&secret=other&proxy=main", "203.0.113.1:1", nil, 0, 400},
+		{"duplicate proxy", "/proxy/?account=alice&secret=correct-secret&proxy=main&proxy=other", "203.0.113.1:1", nil, 0, 400},
 		{"unknown account", "/proxy/?account=nobody&secret=correct-secret&proxy=missing", "203.0.113.1:1", nil, 0, 401},
 		{"wrong secret", "/proxy/?account=alice&secret=wrong&proxy=missing", "203.0.113.1:1", nil, 0, 401},
 		{"unknown proxy", "/proxy/?account=alice&secret=correct-secret&proxy=missing", "203.0.113.1:1", nil, 0, 404},
@@ -243,6 +263,122 @@ func TestConcurrentRequestBudgetFailsClosedAndReleases(t *testing.T) {
 	h.ServeHTTP(w, after)
 	if w.Code != http.StatusOK || calls.Load() != 2 {
 		t.Fatalf("after release status=%d body=%q calls=%d", w.Code, w.Body.String(), calls.Load())
+	}
+}
+
+func TestConcurrentRequestBudgetReleasesAfterTransportFailure(t *testing.T) {
+	tests := []struct {
+		name       string
+		failure    error
+		wantStatus int
+	}{
+		{"transport failure", errors.New("dial detail that must stay private"), http.StatusBadGateway},
+		{"pre-header timeout", context.DeadlineExceeded, http.StatusGatewayTimeout},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var calls atomic.Int64
+			transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					return nil, test.failure
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("recovered")),
+				}, nil
+			})
+			h, _ := newTestHandlerConfigured(t, "http://upstream.example", 100, time.Second, nil, nil, 1, nil, transport)
+
+			first := httptest.NewRecorder()
+			h.ServeHTTP(first, validRequest(http.MethodGet, "/proxy/first", nil))
+			if first.Code != test.wantStatus {
+				t.Fatalf("failed dispatch status=%d body=%q", first.Code, first.Body.String())
+			}
+			second := httptest.NewRecorder()
+			h.ServeHTTP(second, validRequest(http.MethodGet, "/proxy/second", nil))
+			if second.Code != http.StatusOK || second.Body.String() != "recovered" || calls.Load() != 2 {
+				t.Fatalf("following dispatch status=%d body=%q calls=%d", second.Code, second.Body.String(), calls.Load())
+			}
+		})
+	}
+}
+
+func TestHandlerGeneratedErrorsAreSanitized(t *testing.T) {
+	const fixedSecret = "fixed-header-top-secret"
+	type errorCase struct {
+		name       string
+		wantStatus int
+		request    func(*testing.T) (*Handler, *http.Request)
+		forbidden  []string
+	}
+	standard := func(t *testing.T, target string) (*Handler, *http.Request) {
+		h, _ := newTestHandler(t, "http://127.0.0.1:1", 4, time.Second, map[string]string{"X-Upstream-Key": fixedSecret}, nil)
+		req := httptest.NewRequest(http.MethodPost, target, nil)
+		req.RemoteAddr = "203.0.113.9:1"
+		return h, req
+	}
+	tests := []errorCase{
+		{"400", 400, func(t *testing.T) (*Handler, *http.Request) {
+			h, req := standard(t, "/proxy/?account=alice&account=other")
+			return h, req
+		}, nil},
+		{"401 generic auth", 401, func(t *testing.T) (*Handler, *http.Request) {
+			h, _ := newTestHandler(t, "http://127.0.0.1:1", 4, time.Second, map[string]string{"X-Upstream-Key": fixedSecret}, nil)
+			req := httptest.NewRequest(http.MethodGet, "/proxy/?account=private-account&secret=supplied-wrong-secret&proxy=main", nil)
+			req.RemoteAddr = "203.0.113.9:1"
+			return h, req
+		}, []string{"private-account"}},
+		{"403", 403, func(t *testing.T) (*Handler, *http.Request) {
+			h, req := standard(t, "/proxy/?account=alice&secret=correct-secret&proxy=other")
+			return h, req
+		}, nil},
+		{"404", 404, func(t *testing.T) (*Handler, *http.Request) {
+			h, req := standard(t, "/proxy/?account=alice&secret=correct-secret&proxy=missing")
+			return h, req
+		}, nil},
+		{"413", 413, func(t *testing.T) (*Handler, *http.Request) {
+			h, _ := newTestHandler(t, "http://127.0.0.1:1", 4, time.Second, map[string]string{"X-Upstream-Key": fixedSecret}, nil)
+			return h, validRequest(http.MethodPost, "/proxy/", strings.NewReader("oversized"))
+		}, nil},
+		{"500", 500, func(t *testing.T) (*Handler, *http.Request) {
+			h, store := newTestHandler(t, "http://127.0.0.1:1", 4, time.Second, map[string]string{"X-Upstream-Key": fixedSecret}, nil)
+			if err := os.Mkdir(store.path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return h, validRequest(http.MethodGet, "/proxy/", nil)
+		}, []string{"state.json", "replace state", "temporary"}},
+		{"502", 502, func(t *testing.T) (*Handler, *http.Request) {
+			transport := roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("raw transport detail") })
+			h, _ := newTestHandlerConfigured(t, "http://upstream.example", 4, time.Second, map[string]string{"X-Upstream-Key": fixedSecret}, nil, 1, nil, transport)
+			return h, validRequest(http.MethodGet, "/proxy/", nil)
+		}, []string{"raw transport detail", "upstream.example"}},
+		{"503", 503, func(t *testing.T) (*Handler, *http.Request) {
+			h, _ := newTestHandlerConfigured(t, "http://127.0.0.1:1", 4, time.Second, map[string]string{"X-Upstream-Key": fixedSecret}, nil, 1, nil, nil)
+			h.capacity <- struct{}{}
+			t.Cleanup(func() { <-h.capacity })
+			return h, validRequest(http.MethodGet, "/proxy/", nil)
+		}, nil},
+		{"504", 504, func(t *testing.T) (*Handler, *http.Request) {
+			transport := roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })
+			h, _ := newTestHandlerConfigured(t, "http://upstream.example", 4, time.Second, map[string]string{"X-Upstream-Key": fixedSecret}, nil, 1, nil, transport)
+			return h, validRequest(http.MethodGet, "/proxy/", nil)
+		}, []string{"context deadline exceeded", "upstream.example"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			h, req := test.request(t)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != test.wantStatus || w.Header().Get("Content-Type") != "application/json" {
+				t.Fatalf("response=%d body=%q headers=%v", w.Code, w.Body.String(), w.Header())
+			}
+			for _, value := range append([]string{"correct-secret", "supplied-wrong-secret", fixedSecret}, test.forbidden...) {
+				if strings.Contains(w.Body.String(), value) {
+					t.Errorf("error body disclosed %q: %s", value, w.Body.String())
+				}
+			}
+		})
 	}
 }
 
@@ -516,6 +652,12 @@ func TestCachedReverseProxyConcurrentRequestsDoNotContaminate(t *testing.T) {
 type testStore struct {
 	store *state.Store
 	path  string
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
 }
 
 func newTestHandler(t *testing.T, baseURL string, maxBody int64, timeout time.Duration, headers map[string]string, logger *slog.Logger, trusted ...[]netip.Prefix) (*Handler, *testStore) {

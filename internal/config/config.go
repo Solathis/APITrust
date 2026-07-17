@@ -36,8 +36,7 @@ var forbiddenHeaders = map[string]struct{}{
 	"connection": {}, "host": {}, "keep-alive": {}, "proxy-authenticate": {},
 	"proxy-authorization": {}, "proxy-connection": {}, "te": {}, "trailer": {},
 	"transfer-encoding": {}, "upgrade": {},
-	"forwarded": {}, "x-forwarded-for": {}, "x-real-ip": {},
-	"x-forwarded-host": {}, "x-forwarded-proto": {},
+	"forwarded": {}, "x-real-ip": {},
 }
 
 // Config is the immutable, compiled runtime configuration returned by Load.
@@ -312,7 +311,9 @@ func compileProxy(raw diskProxy) (Proxy, error) {
 		if _, exists := p.headers[canonicalName]; exists {
 			return Proxy{}, fmt.Errorf("duplicate fixed header name %q", canonicalName)
 		}
-		if _, forbidden := forbiddenHeaders[strings.ToLower(canonicalName)]; forbidden {
+		lowerName := strings.ToLower(canonicalName)
+		_, forbidden := forbiddenHeaders[lowerName]
+		if forbidden || strings.HasPrefix(lowerName, "x-forwarded-") {
 			return Proxy{}, fmt.Errorf("fixed header %q is managed or hop-by-hop", name)
 		}
 		value, err := resolveHeader(template)

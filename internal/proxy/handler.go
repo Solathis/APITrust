@@ -357,6 +357,6 @@ func containsControl(value string) bool {
 type dispatchKey struct{}
 
 type dispatch struct {
-	ip          netip.Addr
-	host, proto string
+	ip    netip.Addr
+	proto string
 }

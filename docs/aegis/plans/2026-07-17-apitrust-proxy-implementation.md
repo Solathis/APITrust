@@ -216,7 +216,7 @@ Steps:
 7. Run `go vet ./...` and expect no findings.
 8. Run `go build ./cmd/apitrust` and expect a successful executable build.
 9. Start an `httptest`-backed or local disposable upstream smoke scenario and demonstrate one successful proxied request, one locked conflicting IP, and state preservation after reopening the store.
-10. Compare implementation and README against all 17 acceptance items in the approved design and record any intentionally unverified environmental behavior rather than claiming it passed.
+10. Compare implementation and README against all 18 acceptance items in the approved design and record any intentionally unverified environmental behavior rather than claiming it passed.
 
 ### Task 7: Architecture And Security Completion Review
 
@@ -253,7 +253,7 @@ Steps:
 - Compatibility Boundary: new versioned formats with no legacy compatibility paths.
 - Retirement Boundary: none initially; reject accidental fallbacks or duplicate owners during review.
 - Task Batches: configuration; state; IP resolution; HTTP proxy; executable; docs/verification; completion review.
-- Test Obligations: all 17 acceptance groups plus full race, vet, and build checks.
+- Test Obligations: all 18 acceptance groups plus full race, vet, and build checks.
 - Review Gates: focused tests after each owner, then final architecture/security review.
 - Drift Rule: correct implementation drift against the approved spec; stop for user review if the spec itself must change.
 - Evidence Required Before Completion: fresh successful output from full tests, race detector, vet, build, and acceptance mapping.

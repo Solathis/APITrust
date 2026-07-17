@@ -2,11 +2,11 @@
 
 ## Current State
 
-- Active task: Task 6, documentation and end-to-end verification.
-- Completed tasks: Tasks 1 through 5.
-- Remaining tasks: Tasks 6 and 7.
+- Active task: Task 7, architecture, security, and final code review.
+- Completed tasks: Tasks 1 through 6.
+- Remaining tasks: Task 7.
 - Blockers: none.
-- Next step: commit reviewed Task 5, then dispatch Task 6 documentation and verification implementer.
+- Next step: commit reviewed Task 6, then perform Task 7 architecture, security, and final independent code review.
 
 ## Evidence
 
@@ -29,14 +29,16 @@
 - Task 5: full tests, full race detector, vet, and Windows executable build passed.
 - Task 5 specification review: passed after sharing the production transport with all proxies and bounding inbound reads.
 - Task 5 quality review: passed; lifecycle, signal, graceful shutdown, transport cleanup, startup ordering, and sanitized logging have no blocking findings.
+- Task 6 specification review, README audit, and quality review passed.
+- Task 6 fresh full tests, race detector, vet, tidy check, Windows build, successful proxy smoke, and trusted-XFF restart smoke passed. Client A succeeds before and after restart without changing `locked_until`; conflicting client B returns `403 ip_locked` without reaching upstream; secret-boundary scans passed.
 
 ## Drift Check
 
 - Scope: aligned.
 - Compatibility: aligned; no legacy surface.
-- New fallbacks or duplicate owners: none; executable wiring owns lifecycle while the shared transport remains the one actual upstream pool owner.
+- New fallbacks or duplicate owners: none; forwarding-header cleanup converged on one prefix rule and documentation describes only implemented behavior.
 - Decision: `continue`.
 
 ## Resume State
 
-Re-read the approved design, implementation plan, and this checkpoint. Resume with Task 6 documentation and verification only; behavior changes require evidence and review.
+Re-read the approved design, implementation plan, and this checkpoint. Resume with Task 7 review only; behavior changes require a finding, focused repair, and re-verification.

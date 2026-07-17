@@ -157,6 +157,9 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{"managed real ip header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `X-Real-IP: "192.0.2.1"`},
 		{"managed forwarded host header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `X-Forwarded-Host: "evil.example"`},
 		{"managed forwarded proto header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `X-Forwarded-Proto: "https"`},
+		{"managed forwarded port family header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `x-FoRwArDeD-pOrT: "443"`},
+		{"managed forwarded prefix family header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `X-Forwarded-Prefix: "/spoofed"`},
+		{"managed forwarded server family header", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `X-Forwarded-Server: "spoofed.example"`},
 		{"invalid header value", `Authorization: "Bearer ${TEST_UPSTREAM_KEY}"`, `Authorization: "bad\r\nvalue"`},
 		{"unknown field", `listen: ":9090"`, "listen: \":9090\"\n  mystery: true"},
 	}

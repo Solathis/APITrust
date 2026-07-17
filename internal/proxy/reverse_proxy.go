@@ -34,14 +34,14 @@ func newReverseProxy(configured config.Proxy, parameters config.ParameterConfig,
 			out.URL.Path, out.URL.RawPath = joinTargetPath(target, request.In.URL)
 			out.URL.RawQuery = joinQuery(target.RawQuery, request.In.URL.RawQuery)
 
+			for name := range out.Header {
+				if strings.EqualFold(name, "Forwarded") || strings.EqualFold(name, "X-Real-IP") || strings.HasPrefix(strings.ToLower(name), "x-forwarded-") {
+					delete(out.Header, name)
+				}
+			}
 			for name, value := range fixed {
 				out.Header.Set(name, value)
 			}
-			out.Header.Del("Forwarded")
-			out.Header.Del("X-Forwarded-For")
-			out.Header.Del("X-Real-IP")
-			out.Header.Del("X-Forwarded-Host")
-			out.Header.Del("X-Forwarded-Proto")
 			if metadata, ok := request.In.Context().Value(dispatchKey{}).(dispatch); ok {
 				out.Header.Set("X-Forwarded-For", metadata.ip.String())
 				out.Header.Set("X-Forwarded-Proto", metadata.proto)
