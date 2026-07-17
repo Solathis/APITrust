@@ -2,11 +2,11 @@
 
 ## Current State
 
-- Active task: Task 5, executable and lifecycle wiring.
-- Completed tasks: Tasks 1 through 4.
-- Remaining tasks: Tasks 5 through 7.
+- Active task: Task 6, documentation and end-to-end verification.
+- Completed tasks: Tasks 1 through 5.
+- Remaining tasks: Tasks 6 and 7.
 - Blockers: none.
-- Next step: commit reviewed Task 4 and approved spec clarifications, then dispatch Task 5 implementer.
+- Next step: commit reviewed Task 5, then dispatch Task 6 documentation and verification implementer.
 
 ## Evidence
 
@@ -26,14 +26,17 @@
 - Task 4 specification review: passed after path confinement, processing-order, base-query filtering, request-ID, forwarding metadata, body restoration, informational response, and streaming timeout fixes.
 - Task 4 quality review: passed after adding a configured global request budget, removing untrusted Host promotion, and reserving proxy-managed forwarding headers.
 - Approved clarification: pre-header timeout returns `504`; post-header timeout truncates the committed stream. Concurrent proxy capacity defaults to 32 and overload fails before body read or binding.
+- Task 5: full tests, full race detector, vet, and Windows executable build passed.
+- Task 5 specification review: passed after sharing the production transport with all proxies and bounding inbound reads.
+- Task 5 quality review: passed; lifecycle, signal, graceful shutdown, transport cleanup, startup ordering, and sanitized logging have no blocking findings.
 
 ## Drift Check
 
 - Scope: aligned.
 - Compatibility: aligned; no legacy surface.
-- New fallbacks or duplicate owners: none; HTTP orchestration delegates config, identity, and state decisions to their canonical owners.
+- New fallbacks or duplicate owners: none; executable wiring owns lifecycle while the shared transport remains the one actual upstream pool owner.
 - Decision: `continue`.
 
 ## Resume State
 
-Re-read the approved design, implementation plan, and this checkpoint. Resume with Task 5 only; do not expand documentation or release scope early.
+Re-read the approved design, implementation plan, and this checkpoint. Resume with Task 6 documentation and verification only; behavior changes require evidence and review.

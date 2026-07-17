@@ -75,6 +75,17 @@ func TestProxyPreservesAndFiltersRequest(t *testing.T) {
 	}
 }
 
+func TestHandlerSharesSuppliedTransportAcrossProxies(t *testing.T) {
+	supplied := &http.Transport{ResponseHeaderTimeout: 17 * time.Second}
+	h, _ := newTestHandlerConfigured(t, "https://example.com", 1024, time.Second, nil, nil, 32, nil, supplied)
+
+	for id, configured := range h.proxies {
+		if configured.proxy.Transport != supplied {
+			t.Fatalf("proxy %q does not use the supplied transport", id)
+		}
+	}
+}
+
 func TestRejectsDotSegmentsAfterOneDecode(t *testing.T) {
 	var calls atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
@@ -517,6 +528,10 @@ func newTestHandler(t *testing.T, baseURL string, maxBody int64, timeout time.Du
 }
 
 func newTestHandlerWithCapacity(t *testing.T, baseURL string, maxBody int64, timeout time.Duration, headers map[string]string, logger *slog.Logger, maxConcurrent int, trusted []netip.Prefix) (*Handler, *testStore) {
+	return newTestHandlerConfigured(t, baseURL, maxBody, timeout, headers, logger, maxConcurrent, trusted, nil)
+}
+
+func newTestHandlerConfigured(t *testing.T, baseURL string, maxBody int64, timeout time.Duration, headers map[string]string, logger *slog.Logger, maxConcurrent int, trusted []netip.Prefix, transport http.RoundTripper) (*Handler, *testStore) {
 	t.Helper()
 	if headers == nil {
 		headers = map[string]string{}
@@ -570,7 +585,7 @@ proxies:
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := NewHandler(cfg, resolver, store, logger, nil)
+	h, err := NewHandler(cfg, resolver, store, logger, transport)
 	if err != nil {
 		t.Fatal(err)
 	}

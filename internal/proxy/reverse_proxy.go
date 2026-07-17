@@ -15,7 +15,7 @@ import (
 
 type reverseProxy struct{ proxy *httputil.ReverseProxy }
 
-func newReverseProxy(configured config.Proxy, parameters config.ParameterConfig, supplied http.RoundTripper, responseHeaderTimeout time.Duration) *reverseProxy {
+func newReverseProxy(configured config.Proxy, parameters config.ParameterConfig, transport http.RoundTripper) *reverseProxy {
 	target := configured.URL()
 	targetQuery := target.Query()
 	targetQuery.Del(parameters.Account())
@@ -23,7 +23,6 @@ func newReverseProxy(configured config.Proxy, parameters config.ParameterConfig,
 	targetQuery.Del(parameters.Proxy())
 	target.RawQuery = targetQuery.Encode()
 	fixed := configured.FixedHeaders()
-	transport := configuredTransport(supplied, responseHeaderTimeout)
 	rp := &httputil.ReverseProxy{
 		Transport:     transport,
 		FlushInterval: -1,
@@ -66,11 +65,6 @@ func configuredTransport(supplied http.RoundTripper, timeout time.Duration) http
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.ResponseHeaderTimeout = timeout
 		return transport
-	}
-	if transport, ok := supplied.(*http.Transport); ok {
-		clone := transport.Clone()
-		clone.ResponseHeaderTimeout = timeout
-		return clone
 	}
 	return supplied
 }

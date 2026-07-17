@@ -43,7 +43,7 @@ type Handler struct {
 }
 
 // NewHandler constructs immutable routing and reverse-proxy state. A nil
-// transport uses a clone of http.DefaultTransport.
+// transport uses one clone of http.DefaultTransport shared by all proxies.
 func NewHandler(cfg *config.Config, resolver *clientip.Resolver, store *state.Store, logger *slog.Logger, transport http.RoundTripper) (*Handler, error) {
 	if cfg == nil || resolver == nil || store == nil {
 		return nil, errors.New("proxy: config, resolver, and store are required")
@@ -51,6 +51,7 @@ func NewHandler(cfg *config.Config, resolver *clientip.Resolver, store *state.St
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	transport = configuredTransport(transport, cfg.Server().ResponseHeaderTimeout())
 	h := &Handler{
 		server:   cfg.Server(),
 		resolver: resolver,
@@ -67,7 +68,7 @@ func NewHandler(cfg *config.Config, resolver *clientip.Resolver, store *state.St
 		clear(secret)
 	}
 	for _, configured := range cfg.Proxies() {
-		h.proxies[configured.ID()] = newReverseProxy(configured, h.server.Parameters(), transport, h.server.ResponseHeaderTimeout())
+		h.proxies[configured.ID()] = newReverseProxy(configured, h.server.Parameters(), transport)
 	}
 	return h, nil
 }

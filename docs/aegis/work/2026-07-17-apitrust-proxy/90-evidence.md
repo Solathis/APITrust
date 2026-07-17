@@ -45,3 +45,13 @@ Evidence is appended after each reviewed task. This record is advisory and does 
 - Code-quality review: passed.
 - Drift: aligned; no request-controlled upstream authority, Host promotion, managed-header override, or duplicate state/auth owner.
 - Residual nonblocking cleanup: remove unused `dispatch.host`; concurrent cached-proxy test could use a stronger upstream overlap barrier.
+
+## Task 5 - Executable Lifecycle
+
+- Files: `cmd/apitrust/main.go`, `cmd/apitrust/main_test.go`; shared transport correction in `internal/proxy`.
+- Full tests, race detector, vet, and Windows build: passed.
+- Fail-before-listen, health/cancel shutdown, unexpected Serve failure, server timeout fields, transport sharing, and cleanup tests: passed.
+- Specification review: passed.
+- Code-quality review: passed.
+- Drift: aligned; one executable lifecycle owner, one shared upstream transport, no hot reload/TLS/daemon compatibility surface.
+- Residual nonblocking evidence gap: shutdown deadline forced-close branch lacks a deterministic blocked-handler test; `-h` currently exits successfully without displaying help.
