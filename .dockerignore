@@ -1,0 +1,9 @@
+.git
+.github
+.worktrees
+data
+docs
+*.exe
+config.yaml
+docker-compose*.yaml
+README.md

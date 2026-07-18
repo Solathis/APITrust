@@ -68,7 +68,7 @@ func NewHandler(cfg *config.Config, resolver *clientip.Resolver, store *state.St
 		clear(secret)
 	}
 	for _, configured := range cfg.Proxies() {
-		h.proxies[configured.ID()] = newReverseProxy(configured, h.server.Parameters(), transport)
+		h.proxies[configured.ID()] = newReverseProxy(configured, h.server.Parameters(), h.server.ProxyPrefix(), transport)
 	}
 	return h, nil
 }
@@ -199,7 +199,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.TLS != nil {
 		proto = "https"
 	}
-	forward = forward.WithContext(context.WithValue(forward.Context(), dispatchKey{}, dispatch{ip: ip, proto: proto}))
+	forward = forward.WithContext(context.WithValue(forward.Context(), dispatchKey{}, dispatch{
+		ip: ip, proto: proto, account: accountID, secret: secretValue, proxy: proxyID,
+		proxyPrefix: h.server.ProxyPrefix(),
+	}))
 
 	ctx, cancel := context.WithTimeout(forward.Context(), h.server.UpstreamTimeout())
 	defer cancel()
@@ -357,6 +360,10 @@ func containsControl(value string) bool {
 type dispatchKey struct{}
 
 type dispatch struct {
-	ip    netip.Addr
-	proto string
+	ip          netip.Addr
+	proto       string
+	account     string
+	secret      string
+	proxy       string
+	proxyPrefix string
 }

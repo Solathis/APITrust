@@ -117,7 +117,7 @@ Steps:
 
 1. Initialize module `apitrust` and add `gopkg.in/yaml.v3` with `go mod init apitrust` followed by `go get gopkg.in/yaml.v3`.
 2. Define `Config`, `ServerConfig`, `ParameterConfig`, `Account`, and `Proxy` with YAML tags matching the approved example. Store parsed durations, CIDRs, account lookup maps, and proxy lookup maps in unexported compiled fields or a separate returned `RuntimeConfig` so handlers do no reparsing.
-3. Implement `Load(path string) (*Config, error)` using `yaml.Decoder.KnownFields(true)`, apply documented defaults, resolve `secret_env` and `${ENV_NAME}` only in fixed proxy header values, and validate every condition from specification Section 4.
+3. Implement `Load(path string) (*Config, error)` using `yaml.Decoder.KnownFields(true)`, apply documented defaults, load plaintext account `secret` values, resolve `${ENV_NAME}` only in fixed proxy header values, and validate every condition from specification Section 4.
 4. Parse proxy base URLs once. Reject non-HTTP schemes, user info, fragments, duplicate IDs, duplicate parameter names, invalid prefixes, unknown allowed proxies, empty environment values, and non-positive limits or durations.
 5. Write `config.example.yaml` with version `1`, non-secret environment references, one account, one proxy, and comments that explain trusted proxy CIDRs.
 6. Add table-driven tests using temporary YAML files and `t.Setenv`. Cover one valid configuration and each rejection category, including unknown YAML fields.

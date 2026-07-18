@@ -15,7 +15,7 @@ import (
 
 type reverseProxy struct{ proxy *httputil.ReverseProxy }
 
-func newReverseProxy(configured config.Proxy, parameters config.ParameterConfig, transport http.RoundTripper) *reverseProxy {
+func newReverseProxy(configured config.Proxy, parameters config.ParameterConfig, proxyPrefix string, transport http.RoundTripper) *reverseProxy {
 	target := configured.URL()
 	targetQuery := target.Query()
 	targetQuery.Del(parameters.Account())
@@ -47,6 +47,22 @@ func newReverseProxy(configured config.Proxy, parameters config.ParameterConfig,
 				out.Header.Set("X-Forwarded-Proto", metadata.proto)
 			}
 		},
+		ModifyResponse: func(response *http.Response) error {
+			rewriteSetCookies(response.Header, target.Path, proxyPrefix)
+			if response.Request == nil {
+				return nil
+			}
+			metadata, ok := response.Request.Context().Value(dispatchKey{}).(dispatch)
+			if !ok {
+				return nil
+			}
+			if location := response.Header.Get("Location"); location != "" {
+				if rewritten, ok := rewriteLocation(location, target, response.Request.URL, parameters, metadata); ok {
+					response.Header.Set("Location", rewritten)
+				}
+			}
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			status := http.StatusBadGateway
 			code, message := "bad_gateway", "upstream request failed"
@@ -58,6 +74,175 @@ func newReverseProxy(configured config.Proxy, parameters config.ParameterConfig,
 		},
 	}
 	return &reverseProxy{proxy: rp}
+}
+
+func rewriteLocation(raw string, target, requestURL *url.URL, parameters config.ParameterConfig, metadata dispatch) (string, bool) {
+	location, err := url.Parse(raw)
+	if err != nil {
+		return "", false
+	}
+	resolved := requestURL.ResolveReference(location)
+	if !strings.EqualFold(resolved.Scheme, target.Scheme) || !strings.EqualFold(resolved.Host, target.Host) {
+		return "", false
+	}
+
+	query, err := url.ParseQuery(resolved.RawQuery)
+	if err != nil {
+		return "", false
+	}
+	query.Set(parameters.Account(), metadata.account)
+	query.Set(parameters.Secret(), metadata.secret)
+	query.Set(parameters.Proxy(), metadata.proxy)
+	resolved.RawQuery = query.Encode()
+	resolved.Scheme = ""
+	resolved.Host = ""
+	resolved.User = nil
+	pathValue, rawPath, ok := proxyResponsePath(target, resolved, metadata)
+	if !ok {
+		return "", false
+	}
+	resolved.Path, resolved.RawPath = pathValue, rawPath
+	return resolved.String(), true
+}
+
+func proxyResponsePath(target, resolved *url.URL, metadata dispatch) (string, string, bool) {
+	pathValue, rawPath := resolved.Path, resolved.RawPath
+	basePath := strings.TrimSuffix(target.Path, "/")
+	baseEscaped := strings.TrimSuffix(target.EscapedPath(), "/")
+	resolvedEscaped := resolved.EscapedPath()
+	if basePath != "" && basePath != "/" && (pathValue == basePath || strings.HasPrefix(pathValue, strings.TrimSuffix(basePath, "/")+"/")) {
+		if resolvedEscaped != baseEscaped && !strings.HasPrefix(resolvedEscaped, baseEscaped+"/") {
+			return "", "", false
+		}
+		pathValue = strings.TrimPrefix(pathValue, basePath)
+		if rawPath != "" {
+			rawPath = strings.TrimPrefix(rawPath, baseEscaped)
+		}
+	} else if basePath != "" && basePath != "/" {
+		return "", "", false
+	}
+	prefix := metadata.proxyPrefix
+	return joinPathText(prefix, pathValue), joinEscapedProxyPath(prefix, pathValue, rawPath), true
+}
+
+func joinEscapedProxyPath(prefix, plainPath, rawPath string) string {
+	if rawPath == "" {
+		return ""
+	}
+	joined := joinPathText((&url.URL{Path: prefix}).EscapedPath(), rawPath)
+	if joined == (&url.URL{Path: joinPathText(prefix, plainPath)}).EscapedPath() {
+		return ""
+	}
+	return joined
+}
+
+func rewriteSetCookies(header http.Header, targetPath, proxyPrefix string) {
+	values := header.Values("Set-Cookie")
+	if len(values) == 0 {
+		return
+	}
+	rewritten := make([]string, len(values))
+	for i, value := range values {
+		cookie, err := http.ParseSetCookie(value)
+		attributes, ok := parseCookieAttributes(value)
+		if err != nil || len(cookie.Unparsed) != 0 || !ok {
+			rewritten[i] = value
+			continue
+		}
+		pathValue := cookie.Path
+		if strings.HasPrefix(cookie.Path, "/") {
+			base := strings.TrimSuffix(targetPath, "/")
+			if base != "" && base != "/" && (pathValue == base || strings.HasPrefix(pathValue, base+"/")) {
+				pathValue = strings.TrimPrefix(pathValue, base)
+			} else if base != "" && base != "/" {
+				rewritten[i] = value
+				continue
+			}
+			pathValue = joinPathText(proxyPrefix, pathValue)
+		}
+		rewritten[i] = rewriteCookieAttributes(attributes, pathValue)
+	}
+	header.Del("Set-Cookie")
+	for _, value := range rewritten {
+		header.Add("Set-Cookie", value)
+	}
+}
+
+func parseCookieAttributes(raw string) ([]string, bool) {
+	parts := strings.Split(raw, ";")
+	seen := make(map[string]struct{}, len(parts)-1)
+	for _, part := range parts[1:] {
+		attribute := strings.TrimSpace(part)
+		name, value, hasValue := strings.Cut(attribute, "=")
+		lowerName := strings.ToLower(name)
+		if _, duplicate := seen[lowerName]; duplicate {
+			return nil, false
+		}
+		seen[lowerName] = struct{}{}
+		switch lowerName {
+		case "domain", "path":
+			if !hasValue || value == "" {
+				return nil, false
+			}
+		case "expires":
+			if !hasValue {
+				return nil, false
+			}
+			if _, err := http.ParseTime(value); err != nil {
+				return nil, false
+			}
+		case "max-age":
+			if !hasValue || !validMaxAge(value) {
+				return nil, false
+			}
+		case "samesite":
+			if !hasValue || !strings.EqualFold(value, "Strict") && !strings.EqualFold(value, "Lax") && !strings.EqualFold(value, "None") {
+				return nil, false
+			}
+		case "secure", "httponly", "partitioned":
+			if hasValue {
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
+	}
+	return parts, true
+}
+
+func validMaxAge(value string) bool {
+	if value == "" {
+		return false
+	}
+	if value[0] == '-' {
+		value = value[1:]
+	}
+	if value == "" {
+		return false
+	}
+	for i := range value {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func rewriteCookieAttributes(parts []string, pathValue string) string {
+	rewritten := []string{parts[0]}
+	for _, part := range parts[1:] {
+		attribute := strings.TrimSpace(part)
+		name, _, _ := strings.Cut(attribute, "=")
+		switch strings.ToLower(name) {
+		case "domain":
+			continue
+		case "path":
+			rewritten = append(rewritten, "Path="+pathValue)
+		default:
+			rewritten = append(rewritten, attribute)
+		}
+	}
+	return strings.Join(rewritten, "; ")
 }
 
 func configuredTransport(supplied http.RoundTripper, timeout time.Duration) http.RoundTripper {

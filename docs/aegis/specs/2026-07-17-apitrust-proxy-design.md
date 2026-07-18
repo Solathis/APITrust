@@ -84,7 +84,7 @@ server:
 
 accounts:
   - id: "alice"
-    secret_env: "APITRUST_ALICE_SECRET"
+    secret: "replace-with-account-secret"
     allowed_proxies: ["openai"]
 
 proxies:
@@ -94,7 +94,9 @@ proxies:
       Authorization: "Bearer ${UPSTREAM_API_KEY}"
 ```
 
-Account secrets are loaded through `secret_env`. A fixed proxy header may contain `${ENV_NAME}` references, which are resolved from the environment during startup. Environment interpolation is not performed in any other YAML field. Missing or empty referenced values are invalid.
+Account secrets are loaded as plaintext through `secret`. A fixed proxy header may contain `${ENV_NAME}` references, which are resolved from the environment during startup. Environment interpolation is not performed in any other YAML field. Empty account secrets and missing or empty referenced header values are invalid.
+
+Responses preserve status and body. Relative redirects and absolute redirects to the configured upstream origin are rewritten through the configured proxy prefix with the authenticated request's control parameters only when query and escaped-path semantics can be preserved. Redirects to another origin, and same-origin redirects outside a configured non-root base path, remain unchanged. Response cookies have upstream domains removed and representable absolute paths mapped beneath the proxy prefix. Cookies outside a configured non-root base path, cookies with unknown or invalid attributes, and cookies that cannot be parsed remain unchanged as a whole. Response bodies are not rewritten.
 
 Startup fails before listening when configuration contains:
 

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,6 +91,118 @@ func TestProxyPreservesAndFiltersRequest(t *testing.T) {
 	}
 	if got.header.Get("X-Forwarded-For") != "203.0.113.9" || got.header.Get("X-Forwarded-Host") != "" || got.header.Get("X-Forwarded-Proto") != "https" || got.header.Get("Forwarded") != "" || got.header.Get("X-Real-IP") != "" || got.header.Get("X-Forwarded-Port") != "" || got.header.Get("X-Forwarded-Prefix") != "" || got.header.Get("X-Forwarded-Server") != "" || got.header.Get("X-Forwarded-Custom") != "" {
 		t.Fatalf("forwarding headers = %v", got.header)
+	}
+}
+
+func TestProxyRewritesSameUpstreamRedirects(t *testing.T) {
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/relative":
+			w.Header().Set("Location", "/admin/aut_error.html?account=stale&x=1#reason")
+		case "/absolute":
+			w.Header().Set("Location", upstreamURL+"/next?secret=stale")
+		case "/external":
+			w.Header().Set("Location", "https://example.org/login")
+		case "/malformed":
+			w.Header().Set("Location", "://bad")
+		}
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer upstream.Close()
+	upstreamURL = upstream.URL
+
+	h, _ := newTestHandler(t, upstream.URL, 100, time.Second, nil, nil)
+	tests := []struct {
+		path string
+		want string
+	}{
+		{"/proxy/relative", "/proxy/admin/aut_error.html?account=alice&proxy=main&secret=correct-secret&x=1#reason"},
+		{"/proxy/absolute", "/proxy/next?account=alice&proxy=main&secret=correct-secret"},
+		{"/proxy/external", "https://example.org/login"},
+		{"/proxy/malformed", "://bad"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, validRequest(http.MethodGet, tt.path, nil))
+			if w.Code != http.StatusFound || w.Header().Get("Location") != tt.want {
+				t.Fatalf("response=%d Location=%q, want %q", w.Code, w.Header().Get("Location"), tt.want)
+			}
+		})
+	}
+}
+
+func TestProxyRewritesCookieScope(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Set-Cookie", "session=abc; Path=/admin; Domain=upstream.internal; HttpOnly; SameSite=Lax")
+		w.Header().Add("Set-Cookie", "root=one; Path=/; Secure")
+		w.Header().Add("Set-Cookie", "unscoped=yes")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+
+	h, _ := newTestHandler(t, upstream.URL, 100, time.Second, nil, nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, validRequest(http.MethodGet, "/proxy/cookies", nil))
+	got := w.Header().Values("Set-Cookie")
+	want := []string{
+		"session=abc; Path=/proxy/admin; HttpOnly; SameSite=Lax",
+		"root=one; Path=/proxy/; Secure",
+		"unscoped=yes",
+	}
+	if w.Code != http.StatusNoContent || !slices.Equal(got, want) {
+		t.Fatalf("response=%d Set-Cookie=%q, want %q", w.Code, got, want)
+	}
+}
+
+func TestProxyLeavesUnsafeResponseHeadersUnchanged(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/v1%2Fadmin?keep=one;two")
+		w.Header().Add("Set-Cookie", "outside=yes; Path=/admin; Domain=upstream.internal")
+		w.Header().Add("Set-Cookie", "future=yes; Path=/v1/admin; Domain=upstream.internal; Priority=High")
+		w.Header().Add("Set-Cookie", "bad-samesite=yes; Path=/v1/admin; Domain=upstream.internal; SameSite=invalid")
+		w.Header().Add("Set-Cookie", "bad-secure=yes; Path=/v1/admin; Domain=upstream.internal; Secure=value")
+		w.Header().Add("Set-Cookie", "bad-max-age=yes; Path=/v1/admin; Domain=upstream.internal; Max-Age=+10")
+		w.Header().Add("Set-Cookie", "duplicate=yes; Path=/v1/admin; Domain=upstream.internal; SameSite=Lax; SameSite=Strict")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer upstream.Close()
+
+	h, _ := newTestHandler(t, upstream.URL+"/v1", 100, time.Second, nil, nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, validRequest(http.MethodGet, "/proxy/start", nil))
+	if got := w.Header().Get("Location"); got != "/v1%2Fadmin?keep=one;two" {
+		t.Fatalf("Location=%q", got)
+	}
+	wantCookies := []string{
+		"outside=yes; Path=/admin; Domain=upstream.internal",
+		"future=yes; Path=/v1/admin; Domain=upstream.internal; Priority=High",
+		"bad-samesite=yes; Path=/v1/admin; Domain=upstream.internal; SameSite=invalid",
+		"bad-secure=yes; Path=/v1/admin; Domain=upstream.internal; Secure=value",
+		"bad-max-age=yes; Path=/v1/admin; Domain=upstream.internal; Max-Age=+10",
+		"duplicate=yes; Path=/v1/admin; Domain=upstream.internal; SameSite=Lax; SameSite=Strict",
+	}
+	if got := w.Header().Values("Set-Cookie"); !slices.Equal(got, wantCookies) {
+		t.Fatalf("Set-Cookie=%q, want %q", got, wantCookies)
+	}
+}
+
+func TestProxyRewritesCookieWhenTransportResponseHasNoRequest(t *testing.T) {
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusNoContent,
+			Header: http.Header{
+				"Set-Cookie": {"session=abc; Path=/v1/admin; Domain=upstream.internal; HttpOnly"},
+			},
+			Body: io.NopCloser(strings.NewReader("")),
+		}, nil
+	})
+	h, _ := newTestHandlerConfigured(t, "http://upstream.example/v1", 100, time.Second, nil, nil, 32, nil, transport)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, validRequest(http.MethodGet, "/proxy/start", nil))
+	if got := w.Header().Get("Set-Cookie"); got != "session=abc; Path=/proxy/admin; HttpOnly" {
+		t.Fatalf("Set-Cookie=%q", got)
 	}
 }
 
@@ -696,10 +809,10 @@ server:
   response_header_timeout: %s
 accounts:
   - id: alice
-    secret_env: TEST_ACCOUNT_SECRET
+    secret: correct-secret
     allowed_proxies: [main]
   - id: bob
-    secret_env: TEST_BOB_SECRET
+    secret: bob-secret
     allowed_proxies: [other]
 proxies:
   - id: main
@@ -707,8 +820,6 @@ proxies:
 %s  - id: other
     base_url: %q
 `, maxBody, maxConcurrent, timeout, timeout, baseURL, headerYAML, baseURL)
-	t.Setenv("TEST_ACCOUNT_SECRET", "correct-secret")
-	t.Setenv("TEST_BOB_SECRET", "bob-secret")
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(configPath, []byte(configText), 0o600); err != nil {

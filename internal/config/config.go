@@ -67,7 +67,6 @@ type ParameterConfig struct{ account, secret, proxy string }
 
 type Account struct {
 	id             string
-	secretEnv      string
 	secret         []byte
 	allowedProxies []string
 	allowed        map[string]struct{}
@@ -108,7 +107,7 @@ type diskParameters struct {
 
 type diskAccount struct {
 	ID             string   `yaml:"id"`
-	SecretEnv      string   `yaml:"secret_env"`
+	Secret         string   `yaml:"secret"`
 	AllowedProxies []string `yaml:"allowed_proxies"`
 }
 
@@ -200,14 +199,10 @@ func compile(d diskConfig) (*Config, error) {
 		if _, exists := c.accountByID[raw.ID]; exists {
 			return nil, fmt.Errorf("duplicate account ID %q", raw.ID)
 		}
-		if strings.TrimSpace(raw.SecretEnv) == "" {
-			return nil, fmt.Errorf("account %q: secret_env must not be empty", raw.ID)
+		if raw.Secret == "" {
+			return nil, fmt.Errorf("account %q: secret must not be empty", raw.ID)
 		}
-		secret := os.Getenv(raw.SecretEnv)
-		if secret == "" {
-			return nil, fmt.Errorf("account %q: environment variable %q is empty or unset", raw.ID, raw.SecretEnv)
-		}
-		a := Account{id: raw.ID, secretEnv: raw.SecretEnv, secret: []byte(secret), allowed: make(map[string]struct{}), allowedProxies: append([]string(nil), raw.AllowedProxies...)}
+		a := Account{id: raw.ID, secret: []byte(raw.Secret), allowed: make(map[string]struct{}), allowedProxies: append([]string(nil), raw.AllowedProxies...)}
 		for _, proxyID := range raw.AllowedProxies {
 			if _, ok := c.proxyByID[proxyID]; !ok {
 				return nil, fmt.Errorf("account %q: unknown allowed proxy %q", raw.ID, proxyID)
@@ -458,7 +453,6 @@ func (p ParameterConfig) Account() string       { return p.account }
 func (p ParameterConfig) Secret() string        { return p.secret }
 func (p ParameterConfig) Proxy() string         { return p.proxy }
 func (a Account) ID() string                    { return a.id }
-func (a Account) SecretEnv() string             { return a.secretEnv }
 func (a Account) Secret() []byte                { return append([]byte(nil), a.secret...) }
 func (a Account) Allows(proxyID string) bool    { _, ok := a.allowed[proxyID]; return ok }
 func (a Account) AllowedProxies() []string      { return append([]string(nil), a.allowedProxies...) }

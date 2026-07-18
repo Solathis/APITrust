@@ -28,7 +28,7 @@ server:
   trusted_proxies: ["127.0.0.1/32", "2001:db8::/32"]
 accounts:
   - id: "alice"
-    secret_env: "TEST_ACCOUNT_SECRET"
+    secret: "account-secret"
     allowed_proxies: ["primary"]
 proxies:
   - id: "primary"
@@ -38,7 +38,6 @@ proxies:
 `
 
 func TestLoadValid(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 	cfg, err := loadYAML(t, validYAML)
 	if err != nil {
@@ -73,11 +72,10 @@ func TestLoadValid(t *testing.T) {
 }
 
 func TestLoadDefaults(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "secret")
 	cfg, err := loadYAML(t, `version: 1
 accounts:
   - id: alice
-    secret_env: TEST_ACCOUNT_SECRET
+    secret: secret
     allowed_proxies: [primary]
 proxies:
   - id: primary
@@ -100,7 +98,6 @@ proxies:
 }
 
 func TestLoadRejectsInvalidConfiguration(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 
 	tests := []struct {
@@ -111,11 +108,11 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{"unsupported version", "version: 1", "version: 2"},
 		{"missing version", "version: 1", ""},
 		{"empty account ID", `id: "alice"`, `id: ""`},
-		{"duplicate account ID", "accounts:\n", "accounts:\n  - id: alice\n    secret_env: TEST_ACCOUNT_SECRET\n    allowed_proxies: [primary]\n"},
+		{"duplicate account ID", "accounts:\n", "accounts:\n  - id: alice\n    secret: account-secret\n    allowed_proxies: [primary]\n"},
 		{"empty proxy ID", `id: "primary"`, `id: ""`},
 		{"duplicate proxy ID", "proxies:\n", "proxies:\n  - id: primary\n    base_url: https://duplicate.example\n"},
-		{"empty secret env name", `secret_env: "TEST_ACCOUNT_SECRET"`, `secret_env: ""`},
-		{"empty resolved account secret", `secret_env: "TEST_ACCOUNT_SECRET"`, `secret_env: "TEST_EMPTY_SECRET"`},
+		{"empty account secret", `secret: "account-secret"`, `secret: ""`},
+		{"retired secret env field", `secret: "account-secret"`, `secret_env: "TEST_ACCOUNT_SECRET"`},
 		{"unknown allowed proxy", `allowed_proxies: ["primary"]`, `allowed_proxies: ["missing"]`},
 		{"duplicate parameters", `secret: "token"`, `secret: "acct"`},
 		{"invalid prefix no leading slash", `proxy_prefix: "/api/"`, `proxy_prefix: "api/"`},
@@ -175,7 +172,6 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 }
 
 func TestLoadRejectsExplicitNulls(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 
 	tests := []struct {
@@ -201,7 +197,6 @@ func TestLoadRejectsExplicitNulls(t *testing.T) {
 }
 
 func TestLoadRejectsTrailingDocument(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 	if _, err := loadYAML(t, validYAML+"---\nversion: 1\n"); err == nil {
 		t.Fatal("Load() error = nil, want trailing document rejection")
@@ -209,7 +204,6 @@ func TestLoadRejectsTrailingDocument(t *testing.T) {
 }
 
 func TestEnvironmentInterpolationIsLimitedToHeaders(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 	t.Setenv("OTHER_VALUE", "expanded")
 	yaml := strings.Replace(validYAML, `state_file: "state.json"`, `state_file: "${OTHER_VALUE}"`, 1)
@@ -223,7 +217,6 @@ func TestEnvironmentInterpolationIsLimitedToHeaders(t *testing.T) {
 }
 
 func TestLoadRuntimeConfigIsImmutable(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 	cfg, err := loadYAML(t, validYAML)
 	if err != nil {
@@ -258,7 +251,6 @@ func TestLoadRuntimeConfigIsImmutable(t *testing.T) {
 }
 
 func TestFormattingRedactsSecretsForAllGoFormats(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 	cfg, err := loadYAML(t, validYAML)
 	if err != nil {
@@ -277,7 +269,6 @@ func TestFormattingRedactsSecretsForAllGoFormats(t *testing.T) {
 }
 
 func TestHeaderEnvironmentValueIsNotReparsed(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "literal ${NOT_A_REFERENCE}")
 	cfg, err := loadYAML(t, validYAML)
 	if err != nil {
@@ -290,7 +281,6 @@ func TestHeaderEnvironmentValueIsNotReparsed(t *testing.T) {
 }
 
 func TestAddedValidationErrorsAreSpecific(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 	t.Setenv("TEST_EMPTY_HEADER", "")
 	tests := []struct{ name, old, replacement, want string }{

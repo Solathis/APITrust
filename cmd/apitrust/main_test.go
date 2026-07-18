@@ -45,7 +45,6 @@ func TestDefaultConfigArgument(t *testing.T) {
 }
 
 func TestStartupFailuresOccurBeforeListen(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 
 	tests := []struct {
@@ -98,7 +97,6 @@ func TestStartupFailuresOccurBeforeListen(t *testing.T) {
 }
 
 func TestResolverFailureOccursBeforeListen(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 	dir := t.TempDir()
 	configPath := writeConfig(t, dir, filepath.Join(dir, "state.json"), "127.0.0.1:0")
@@ -117,7 +115,6 @@ func TestResolverFailureOccursBeforeListen(t *testing.T) {
 }
 
 func TestListenerFailureIsSanitized(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 	dir := t.TempDir()
 	configPath := writeConfig(t, dir, filepath.Join(dir, "state.json"), "127.0.0.1:0")
@@ -136,7 +133,6 @@ func TestListenerFailureIsSanitized(t *testing.T) {
 }
 
 func TestServerHealthAndCancellation(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 	dir := t.TempDir()
 	configPath := writeConfig(t, dir, filepath.Join(dir, "state.json"), "127.0.0.1:0")
@@ -177,7 +173,6 @@ func TestServerHealthAndCancellation(t *testing.T) {
 }
 
 func TestUnexpectedServeFailureReturnsNonzero(t *testing.T) {
-	t.Setenv("TEST_ACCOUNT_SECRET", "account-secret")
 	t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
 	dir := t.TempDir()
 	configPath := writeConfig(t, dir, filepath.Join(dir, "state.json"), "127.0.0.1:0")
@@ -214,7 +209,7 @@ server:
   shutdown_timeout: 1s
 accounts:
   - id: alice
-    secret_env: TEST_ACCOUNT_SECRET
+    secret: account-secret
     allowed_proxies: [upstream]
 proxies:
   - id: upstream

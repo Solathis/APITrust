@@ -2,6 +2,53 @@
 
 APITrust 是一个单实例 Go HTTP 反向代理。它用账户和密钥认证调用方，按账户授权静态配置的上游，并为每个 `(account, proxy)` 组合持久化固定窗口的客户端 IP 锁。请求不能指定上游地址，因此不能绕过静态代理清单。
 
+## 快速开始：Docker Compose
+
+APITrust 镜像发布到 `ghcr.io/solathis/apitrust`，支持 `linux/amd64` 和 `linux/arm64`。
+
+```bash
+cp config.docker.example.yaml config.yaml
+cp docker-compose.example.yaml docker-compose.yaml
+mkdir -p data
+sudo chown 10001:10001 data
+docker compose up -d
+curl -i http://127.0.0.1:38080/healthz
+```
+
+启动前必须修改 `config.yaml` 中的账户密钥和上游地址。Compose 将配置只读挂载到 `/etc/apitrust/config.yaml`，将状态目录挂载到 `/var/lib/apitrust`。不要将真实的 `config.yaml` 提交到版本库。
+
+直接使用 Docker：
+
+```bash
+docker run -d --name apitrust \
+  --restart unless-stopped \
+  -p 38080:8080 \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  -v "$PWD/config.yaml:/etc/apitrust/config.yaml:ro" \
+  -v "$PWD/data:/var/lib/apitrust" \
+  ghcr.io/solathis/apitrust:latest
+```
+
+Windows PowerShell：
+
+```powershell
+Copy-Item config.docker.example.yaml config.yaml
+New-Item -ItemType Directory -Force data
+docker run -d --name apitrust `
+  --restart unless-stopped `
+  -p 38080:8080 `
+  --read-only `
+  --cap-drop ALL `
+  --security-opt no-new-privileges `
+  -v "${PWD}/config.yaml:/etc/apitrust/config.yaml:ro" `
+  -v "${PWD}/data:/var/lib/apitrust" `
+  ghcr.io/solathis/apitrust:latest
+```
+
+容器以 UID/GID `10001` 的非 root 用户运行。Linux bind mount 的 `data` 目录必须允许该 UID 写入；上例通过 `chown` 设置权限。容器内配置必须使用 `listen: ":8080"` 和可写的 `state_file: "/var/lib/apitrust/state.json"`。一个状态目录只能由一个 APITrust 容器写入，不能通过共享同一目录扩容。
+
 ## IP 锁语义
 
 锁键是 `(account ID, proxy ID)`，不是账户、代理或 IP 单独一项。不同账户可使用同一代理；同一账户访问不同代理也有各自的锁。
@@ -33,19 +80,7 @@ PowerShell：
 ```powershell
 go build -o apitrust.exe ./cmd/apitrust
 Copy-Item config.example.yaml config.yaml
-$accountSecret = Read-Host 'APITrust account secret' -AsSecureString
-$upstreamKey = Read-Host 'Upstream API key' -AsSecureString
-$accountBstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($accountSecret)
-$upstreamBstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($upstreamKey)
-try {
-    $env:APITRUST_ALICE_SECRET = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($accountBstr)
-    $env:UPSTREAM_API_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($upstreamBstr)
-} finally {
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($accountBstr)
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($upstreamBstr)
-    $accountSecret.Dispose()
-    $upstreamKey.Dispose()
-}
+# 编辑 config.yaml，设置账户 secret、授权代理和上游地址。
 ```
 
 Bash：
@@ -53,12 +88,10 @@ Bash：
 ```bash
 go build -o apitrust ./cmd/apitrust
 cp config.example.yaml config.yaml
-read -r -s -p 'APITrust account secret: ' APITRUST_ALICE_SECRET; printf '\n'
-read -r -s -p 'Upstream API key: ' UPSTREAM_API_KEY; printf '\n'
-export APITRUST_ALICE_SECRET UPSTREAM_API_KEY
+# 编辑 config.yaml，设置账户 secret、授权代理和上游地址。
 ```
 
-复制配置后，编辑 `config.yaml` 中的监听地址、账户、授权代理和真实上游。交互输入避免把密钥字面值写入 shell history，但环境变量和服务进程内存仍包含明文；应使用受控服务账户和部署密钥设施。不要把本地配置、密钥或状态文件提交到版本库。
+复制配置后，编辑 `config.yaml` 中的监听地址、账户明文密钥、授权代理和真实上游。`config.yaml` 是敏感文件；不要把本地配置、密钥或状态文件提交到版本库，并应限制服务账户以外的读取权限。
 
 ## 配置
 
@@ -85,15 +118,14 @@ server:
     - "127.0.0.1/32"
 
 accounts:
-  - id: "alice"
-    secret_env: "APITRUST_ALICE_SECRET"
-    allowed_proxies: ["example"]
+  - id: "test"
+    secret: "replace-with-a-strong-secret"
+    allowed_proxies: ["ocr"]
 
 proxies:
-  - id: "example"
-    base_url: "https://api.example.com/v1"
-    headers:
-      Authorization: "Bearer ${UPSTREAM_API_KEY}"
+  - id: "ocr"
+    base_url: "http://192.168.1.120:8080"
+    headers: {}
 ```
 
 字段说明：
@@ -115,13 +147,13 @@ proxies:
 | `server.parameters.proxy` | 代理 ID 查询参数名，默认 `proxy`；三个参数名必须互不相同。 |
 | `server.trusted_proxies` | APITrust 直接连接的可信反向代理 CIDR 列表；可省略。 |
 | `accounts[].id` | 唯一、非空的账户 ID。 |
-| `accounts[].secret_env` | 保存账户密钥的环境变量名；账户密钥必须通过此字段读取，变量必须存在且非空。 |
+| `accounts[].secret` | 账户明文密钥，必须非空；配置文件必须按敏感文件保护。 |
 | `accounts[].allowed_proxies` | 此账户可使用的代理 ID 列表。 |
 | `proxies[].id` | 唯一、非空的代理 ID。 |
 | `proxies[].base_url` | 静态上游 `http` 或 `https` URL，可包含基础路径和普通查询参数，但不能含用户信息或 fragment。 |
 | `proxies[].headers` | 发往上游的固定请求头；值可以是 YAML 字面文本，也可以在字面文本中包含 `${ENV_NAME}` 插值。固定值在客户端头之后应用，因此同名固定值优先。 |
 
-环境变量解析边界是严格的：账户密钥必须由 `secret_env` 指定的环境变量提供；`${ENV_NAME}` 插值只发生在 `proxies[].headers` 的值中，且可与字面前后缀组合，例如 `Bearer ${UPSTREAM_API_KEY}`。固定头也可完全使用 YAML 字面值，但密钥类固定头建议仅从环境变量插入。由于 YAML 可能包含固定凭据或其他敏感头值，必须始终将配置文件作为敏感文件保护。其他 YAML 字段不会插值。任何被引用变量缺失或为空都会使启动失败。未知字段、无效版本、重复 ID、未知授权代理、无效 CIDR、时长、限制、前缀或 URL 也会在监听前使启动失败。
+账户密钥只从 `accounts[].secret` 读取，不进行环境变量插值。`${ENV_NAME}` 插值只发生在 `proxies[].headers` 的值中，且可与字面前后缀组合，例如 `Bearer ${UPSTREAM_API_KEY}`。固定头也可完全使用 YAML 字面值。由于 YAML 包含账户明文密钥，并可能包含固定凭据或其他敏感头值，必须始终将配置文件作为敏感文件保护。其他 YAML 字段不会插值。任何固定头引用的变量缺失或为空都会使启动失败。未知字段、无效版本、重复 ID、未知授权代理、无效 CIDR、时长、限制、前缀或 URL 也会在监听前使启动失败。
 
 固定头名称必须是合法 HTTP token，值不能包含非法控制字符；按大小写不敏感比较的重复头会使启动失败。`Host`、hop-by-hop 头（如 `Connection`、`Keep-Alive`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`、`Proxy-Authenticate`、`Proxy-Authorization`、`Proxy-Connection`）以及 APITrust 管理的 `Forwarded`、`X-Real-IP` 和整个 `X-Forwarded-*` 头族均禁止配置。
 
@@ -137,7 +169,7 @@ proxies:
 ./apitrust -config config.yaml
 ```
 
-不指定 `-config` 时读取 `config.yaml`。配置、状态和环境变量全部在启动时读取；不支持热重载，修改后必须正常停止并重启。
+不指定 `-config` 时读取 `config.yaml`。配置、状态和固定头引用的环境变量全部在启动时读取；不支持热重载，修改后必须正常停止并重启。
 
 健康检查：
 
@@ -146,6 +178,36 @@ curl -i http://127.0.0.1:8080/healthz
 ```
 
 仅精确的 `GET /healthz` 返回 `200` 和 `ok`。它表示进程已完成启动并正在响应，不会探测上游，也不代表上游、外部网络或凭据可用。
+
+### OCR 调用示例
+
+以下示例假设账户和代理均为 `test`/`ocr`，监听端口为 `38080`。实际密钥不要写入 shell 历史；生产环境应使用受控客户端并对查询参数日志脱敏。
+
+JSON 上游接口：
+
+```bash
+curl 'http://127.0.0.1:38080/proxy/ocr?account=test&secret=<ACCOUNT_SECRET>&proxy=ocr' \
+  -H 'Content-Type: application/json' \
+  --data-raw '{"image":"data:image/jpeg;base64,...","token":"<OCR_TOKEN>"}'
+```
+
+若上游 OCR 要求 multipart 表单，必须使用 form-data；APITrust 会透明保留 multipart body 和 boundary：
+
+```bash
+curl 'http://127.0.0.1:38080/proxy/ocr?account=test&secret=<ACCOUNT_SECRET>&proxy=ocr' \
+  --form-string 'image=data:image/jpeg;base64,...' \
+  --form-string 'token=<OCR_TOKEN>'
+```
+
+上传文件：
+
+```bash
+curl 'http://127.0.0.1:38080/proxy/ocr?account=test&secret=<ACCOUNT_SECRET>&proxy=ocr' \
+  --form 'file=@./image.jpg' \
+  --form-string 'token=<OCR_TOKEN>'
+```
+
+不要手动设置 multipart 的 `Content-Type`；curl/Apifox 必须生成包含 boundary 的请求头。使用 `curl --location` 跟随 `302` 时不要额外指定 `--request POST`，否则 curl 可能在跳转后继续 POST 并造成上游重定向循环。
 
 以下 URL 只展示请求结构，其中 `<ACCOUNT>`、`<ACCOUNT_SECRET>` 和 `<PROXY_ID>` 都是故意无效的占位符：
 
@@ -219,6 +281,10 @@ try {
 
 若 `base_url` 是 `https://api.example.com/v1`，请求路径 `/proxy/chat/completions` 会组成上游路径 `/v1/chat/completions`。`proxy_prefix` 会被移除，基础路径与剩余路径都会保留，转义路径保持其语义。配置的三个控制参数无论采用默认名还是自定义名，所有出现项都会在转发前移除；其他查询参数以及 `base_url` 中的非控制参数会保留。控制参数缺失、为空或重复均返回 `400`。
 
+上游返回相对 `Location` 或指向同一配置上游的绝对 `Location` 时，APITrust 会将其改写到 `proxy_prefix` 下，并加入当前请求唯一的账户、密钥和代理控制参数，使客户端跟随重定向时仍经过 APITrust。指向其他源的重定向保持原样，绝不会附加 APITrust 凭据。若 `base_url` 带基础路径，则只有仍位于该基础路径内的重定向才能无歧义改写；超出基础路径的同源重定向保持原样。重写后的 URL 包含账户密钥，仍须按“安全部署”要求对客户端历史、Referer 和每层日志进行保护。
+
+上游 `Set-Cookie` 中的 `Domain` 会被移除，能在配置的 `base_url` 基础路径内无损表示的绝对 `Path` 会映射到 `proxy_prefix` 下；`Secure`、`HttpOnly`、`SameSite`、`Max-Age` 和 `Expires` 等属性保留。越过非根基础路径、无法解析或包含未知/无效属性的 Cookie 整体原样返回。APITrust 不改写 HTML、JavaScript、JSON 或其他响应体中的 URL。
+
 ## 错误响应
 
 由 APITrust handler 生成的错误使用 `Content-Type: application/json`，例如：
@@ -279,7 +345,7 @@ APITrust 发往上游时会清除收到的 `Forwarded`、`X-Real-IP` 和整个 `
 
 账户密钥位于查询字符串中。即使 APITrust 自身从不记录原始查询，密钥仍可能在请求到达应用之前出现在浏览器地址栏和历史、客户端诊断、Nginx/ingress access log、负载均衡器、CDN 和安全设备日志中。必须在每一层将配置的密钥参数做查询值脱敏，或完全禁用查询字符串日志；仅依赖 APITrust 日志脱敏不够。优先使用不会保存历史的客户端，并限制这些外部日志的读取和保留期限。
 
-限制配置文件、进程环境和状态目录的读取权限。账户密钥来自环境变量；固定上游头可以使用环境变量插值，也可以直接写成 YAML 字面值。二者都不会写入状态 JSON，但 YAML 可能包含敏感信息，必须按可能承载密钥的文件进行保护。
+限制配置文件、进程环境和状态目录的读取权限。账户密钥以明文保存在 YAML 中；固定上游头可以使用环境变量插值，也可以直接写成 YAML 字面值。二者都不会写入状态 JSON，但 YAML 必须作为承载密钥的敏感文件保护。
 
 ## 状态、备份与恢复
 
