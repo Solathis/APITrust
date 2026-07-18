@@ -44,7 +44,7 @@ Evidence is appended after each reviewed task. This record is advisory and does 
 - Specification review: passed against the clarified streaming timeout contract.
 - Code-quality review: passed.
 - Drift: aligned; no request-controlled upstream authority, Host promotion, managed-header override, or duplicate state/auth owner.
-- Residual nonblocking cleanup: remove unused `dispatch.host`; concurrent cached-proxy test could use a stronger upstream overlap barrier.
+- Resolved cleanup: unused `dispatch.host` was removed. Residual nonblocking evidence gap: the concurrent cached-proxy test could use a stronger upstream overlap barrier.
 
 ## Task 5 - Executable Lifecycle
 
@@ -94,3 +94,11 @@ Evidence is appended after each reviewed task. This record is advisory and does 
 - Acceptance 18, process-wide request budget and release: `TestConcurrentRequestBudgetFailsClosedAndReleases` and `TestConcurrentRequestBudgetReleasesAfterTransportFailure` cover overload without body read/bind/upstream and release after success, transport failure, and pre-header timeout.
 - Evidence commands for Task 6: `gofmt`, `go test -count=1 ./internal/proxy`, `go test -count=1 ./...`, `go test -race -count=1 ./...`, `go vet ./...`, and `go mod tidy -diff`.
 - Environmental behavior not claimed by local automation: production TLS termination, ingress/Nginx/CDN query redaction, Windows service-account ACLs, Unix effective permissions, and target production filesystem durability semantics.
+
+## Task 7 - Architecture, Security, and Final Review
+
+- Final independent code review: PASS. The review found no blocking ownership, persistence, forwarding-trust, request-controlled upstream authority, credential-boundary, or unnecessary-complexity issue at `HEAD` `61ca0a7`.
+- ADR disposition: create `docs/aegis/adr/ADR-0001-single-instance-trust-and-state-boundaries.md` with status Accepted and index it. The approved design remains the current product and architecture baseline, is cited unchanged, and requires no duplicate baseline snapshot.
+- Security review transparency: dedicated security subagent attempts returned no report and are not claimed as passed. Security evidence instead consists of the final independent code review attack-surface assessment, per-task security-sensitive reviews and tests, the race suite, sanitization tests, and process smoke.
+- Residual deployment caveats remain: production TLS termination, ingress query redaction, filesystem and service-account permissions, trusted-proxy CIDR accuracy, single-process JSON ownership, and target-filesystem durability require deployment-specific validation.
+- Status: Task 7 remains active pending architecture review and final verification. This evidence and the ADR are advisory and do not grant completion authority.
