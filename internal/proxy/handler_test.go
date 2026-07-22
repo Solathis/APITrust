@@ -549,6 +549,137 @@ func TestStatePersistenceFailureIsSanitizedAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestAPIStatusEndpoint(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer upstream.Close()
+	h, _ := newTestHandler(t, upstream.URL, 100, time.Second, nil, nil)
+
+	statusRequest := func(path string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "203.0.113.9:1234"
+		return req
+	}
+
+	t.Run("available when enabled default", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, statusRequest("/main/apistatus?account=alice&secret=correct-secret"))
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/json" {
+			t.Fatalf("status=%d headers=%v body=%q", w.Code, w.Header(), w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), `"proxy":"main"`) || !strings.Contains(w.Body.String(), `"available":true`) {
+			t.Fatalf("body=%q", w.Body.String())
+		}
+	})
+
+	t.Run("unauthorized wrong secret", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, statusRequest("/main/apistatus?account=alice&secret=wrong"))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("status=%d", w.Code)
+		}
+	})
+
+	t.Run("forbidden unauthorized proxy", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, statusRequest("/other/apistatus?account=alice&secret=correct-secret"))
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("status=%d", w.Code)
+		}
+	})
+
+	t.Run("not found unknown proxy", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, statusRequest("/missing/apistatus?account=alice&secret=correct-secret"))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("status=%d", w.Code)
+		}
+	})
+
+	t.Run("bad request missing secret", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, statusRequest("/main/apistatus?account=alice"))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d", w.Code)
+		}
+	})
+
+	t.Run("bad request explicit proxy param rejected", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, statusRequest("/main/apistatus?account=alice&secret=correct-secret&proxy=main"))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d", w.Code)
+		}
+	})
+}
+
+func TestAPIStatusDisabledProxyReportsUnavailable(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer upstream.Close()
+	h, _ := newTestHandlerWithEnabled(t, upstream.URL, map[string]bool{"main": false, "other": true})
+
+	req := httptest.NewRequest(http.MethodGet, "/main/apistatus?account=alice&secret=correct-secret", nil)
+	req.RemoteAddr = "203.0.113.9:1234"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), `"available":false`) {
+		t.Fatalf("body=%q", w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/other/apistatus?account=bob&secret=bob-secret", nil)
+	req.RemoteAddr = "203.0.113.9:1234"
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), `"available":true`) {
+		t.Fatalf("body=%q", w.Body.String())
+	}
+}
+
+func TestAPIStatusIPLockEnforced(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer upstream.Close()
+	h, _ := newTestHandler(t, upstream.URL, 100, time.Second, nil, nil, []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")})
+
+	first := httptest.NewRequest(http.MethodGet, "/main/apistatus?account=alice&secret=correct-secret", nil)
+	first.RemoteAddr = "127.0.0.1:1"
+	first.Header.Set("X-Forwarded-For", "198.51.100.1")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, first)
+	if w.Code != http.StatusOK {
+		t.Fatalf("first=%d %s", w.Code, w.Body.String())
+	}
+
+	locked := httptest.NewRequest(http.MethodGet, "/main/apistatus?account=alice&secret=correct-secret", nil)
+	locked.RemoteAddr = "127.0.0.1:1"
+	locked.Header.Set("X-Forwarded-For", "198.51.100.2")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, locked)
+	if w.Code != http.StatusForbidden || w.Header().Get("Retry-After") == "" || !strings.Contains(w.Body.String(), `"ip_locked"`) {
+		t.Fatalf("locked=%d %q headers=%v", w.Code, w.Body.String(), w.Header())
+	}
+}
+
+func TestAPIStatusDoesNotConflictWithProxyPrefix(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer upstream.Close()
+	h, _ := newTestHandler(t, upstream.URL, 100, time.Second, nil, nil)
+
+	// A path that starts with proxy_prefix must not be intercepted by the status matcher.
+	req := httptest.NewRequest(http.MethodGet, "/proxy/main/apistatus?account=alice&secret=correct-secret&proxy=main", nil)
+	req.RemoteAddr = "203.0.113.9:1234"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	// This routes through the proxy path, upstream returns 200.
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+	}
+}
+
 func TestHealthContract(t *testing.T) {
 	h, _ := newTestHandler(t, "http://127.0.0.1:1", 100, time.Second, nil, nil)
 	for _, test := range []struct {
@@ -784,6 +915,56 @@ func newTestHandler(t *testing.T, baseURL string, maxBody int64, timeout time.Du
 
 func newTestHandlerWithCapacity(t *testing.T, baseURL string, maxBody int64, timeout time.Duration, headers map[string]string, logger *slog.Logger, maxConcurrent int, trusted []netip.Prefix) (*Handler, *testStore) {
 	return newTestHandlerConfigured(t, baseURL, maxBody, timeout, headers, logger, maxConcurrent, trusted, nil)
+}
+
+func newTestHandlerWithEnabled(t *testing.T, baseURL string, enabledByProxy map[string]bool) (*Handler, *testStore) {
+	t.Helper()
+	var proxyYAML strings.Builder
+	for id, enabled := range enabledByProxy {
+		proxyYAML.WriteString(fmt.Sprintf("  - id: %s\n    base_url: %q\n    enabled: %t\n", id, baseURL, enabled))
+	}
+	configText := fmt.Sprintf(`version: 1
+server:
+  proxy_prefix: /proxy/
+  state_file: state.json
+  lock_duration: 1h
+  max_body_bytes: 100
+  max_concurrent_requests: 32
+  upstream_timeout: 1s
+  response_header_timeout: 1s
+accounts:
+  - id: alice
+    secret: correct-secret
+    allowed_proxies: [main]
+  - id: bob
+    secret: bob-secret
+    allowed_proxies: [other]
+proxies:
+%s
+`, proxyYAML.String())
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(configText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("load config: %v\n%s", err, configText)
+	}
+	resolver, err := clientip.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dir, "state.json")
+	store, err := state.Open(statePath, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(cfg, resolver, store, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, &testStore{store: store, path: statePath}
 }
 
 func newTestHandlerConfigured(t *testing.T, baseURL string, maxBody int64, timeout time.Duration, headers map[string]string, logger *slog.Logger, maxConcurrent int, trusted []netip.Prefix, transport http.RoundTripper) (*Handler, *testStore) {

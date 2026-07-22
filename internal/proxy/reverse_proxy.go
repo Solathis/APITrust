@@ -13,7 +13,10 @@ import (
 	"apitrust/internal/config"
 )
 
-type reverseProxy struct{ proxy *httputil.ReverseProxy }
+type reverseProxy struct {
+	proxy   *httputil.ReverseProxy
+	enabled bool
+}
 
 func newReverseProxy(configured config.Proxy, parameters config.ParameterConfig, proxyPrefix string, transport http.RoundTripper) *reverseProxy {
 	target := configured.URL()
@@ -73,7 +76,7 @@ func newReverseProxy(configured config.Proxy, parameters config.ParameterConfig,
 			writeError(w, status, code, message, 0)
 		},
 	}
-	return &reverseProxy{proxy: rp}
+	return &reverseProxy{proxy: rp, enabled: configured.Enabled()}
 }
 
 func rewriteLocation(raw string, target, requestURL *url.URL, parameters config.ParameterConfig, metadata dispatch) (string, bool) {

@@ -102,6 +102,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if proxyID, ok := matchAPIStatusPath(r.URL.Path, h.server.ProxyPrefix()); ok {
+		decision, accountID, proxyID, clientIP = h.serveAPIStatus(recorder, r, proxyID)
+		return
+	}
+
 	filtered, accountValue, secretValue, proxyValue, err := h.validateRequest(r)
 	if err != nil {
 		decision = "bad_request"
@@ -208,6 +213,129 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	decision = "allowed"
 	rp.proxy.ServeHTTP(recorder, forward.WithContext(ctx))
+}
+
+// matchAPIStatusPath recognizes `/{proxy_id}/apistatus` and returns the proxy ID.
+// It rejects paths under the configured proxy_prefix so the proxied routes keep
+// their existing behavior, and rejects dot segments and control characters the
+// same way validateRequest does.
+func matchAPIStatusPath(pathValue, proxyPrefix string) (string, bool) {
+	if !strings.HasSuffix(pathValue, "/apistatus") {
+		return "", false
+	}
+	trimmed := strings.TrimSuffix(pathValue, "/apistatus")
+	if trimmed == "" {
+		return "", false
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", false
+	}
+	if strings.HasPrefix(pathValue, proxyPrefix) {
+		return "", false
+	}
+	if strings.Contains(pathValue, "\\") || containsControl(pathValue) {
+		return "", false
+	}
+	segments := strings.Split(trimmed, "/")
+	if len(segments) != 2 {
+		return "", false
+	}
+	proxyID := segments[1]
+	if proxyID == "" || proxyID == "." || proxyID == ".." {
+		return "", false
+	}
+	return proxyID, true
+}
+
+type apiStatusResponse struct {
+	Proxy     string `json:"proxy"`
+	Available bool   `json:"available"`
+}
+
+// serveAPIStatus authenticates and authorizes the caller against the proxy ID
+// in the path, then returns the static enabled flag for that proxy. It reuses
+// the same account/secret credential, allowed_proxies authorization, and IP
+// lock chain as proxied requests so the status endpoint cannot be used to
+// enumerate proxies or bypass the lock.
+func (h *Handler) serveAPIStatus(w http.ResponseWriter, r *http.Request, proxyValue string) (decision, accountID, proxyID, clientIP string) {
+	proxyID = proxyValue
+	params := h.server.Parameters()
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		decision = "bad_request"
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid request", 0)
+		return
+	}
+	accountValue, err := exactlyOne(values, params.Account())
+	if err != nil {
+		decision = "bad_request"
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid request", 0)
+		return
+	}
+	secretValue, err := exactlyOne(values, params.Secret())
+	if err != nil {
+		decision = "bad_request"
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid request", 0)
+		return
+	}
+	if dup := values[params.Proxy()]; len(dup) != 0 {
+		decision = "bad_request"
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid request", 0)
+		return
+	}
+
+	ip, err := h.resolver.Resolve(r)
+	if err != nil {
+		decision = "invalid_client_ip"
+		writeError(w, http.StatusBadRequest, "invalid_client_ip", "invalid client forwarding data", 0)
+		return
+	}
+	clientIP = ip.String()
+
+	policy, knownAccount := h.accounts[accountValue]
+	want := h.dummy
+	if knownAccount {
+		want = policy.hash
+	}
+	supplied := sha256.Sum256([]byte(secretValue))
+	authenticated := subtle.ConstantTimeCompare(supplied[:], want[:]) == 1 && knownAccount
+	if !authenticated {
+		decision = "unauthorized"
+		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid credentials", 0)
+		return
+	}
+	accountID = policy.account.ID()
+
+	configured, knownProxy := h.proxies[proxyValue]
+	if !knownProxy {
+		decision = "proxy_not_found"
+		writeError(w, http.StatusNotFound, "not_found", "proxy not found", 0)
+		return
+	}
+	if !policy.account.Allows(proxyValue) {
+		decision = "forbidden"
+		writeError(w, http.StatusForbidden, "forbidden", "proxy not authorized", 0)
+		return
+	}
+
+	lock, err := h.store.Authorize(accountID, proxyID, ip)
+	if err != nil {
+		decision = "state_failure"
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error", 0)
+		return
+	}
+	if !lock.Allowed {
+		decision = "ip_locked"
+		w.Header().Set("Retry-After", strconv.FormatInt(lock.RetryAfterSeconds, 10))
+		writeError(w, http.StatusForbidden, "ip_locked", "client IP is locked", lock.RetryAfterSeconds)
+		return
+	}
+
+	decision = "status_allowed"
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(apiStatusResponse{Proxy: proxyValue, Available: configured.enabled})
+	return
 }
 
 func (h *Handler) validateRequest(r *http.Request) (url.Values, string, string, string, error) {

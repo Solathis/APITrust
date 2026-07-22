@@ -125,6 +125,7 @@ accounts:
 proxies:
   - id: "ocr"
     base_url: "http://192.168.1.120:8080"
+    enabled: true
     headers: {}
 ```
 
@@ -151,6 +152,7 @@ proxies:
 | `accounts[].allowed_proxies` | 此账户可使用的代理 ID 列表。 |
 | `proxies[].id` | 唯一、非空的代理 ID。 |
 | `proxies[].base_url` | 静态上游 `http` 或 `https` URL，可包含基础路径和普通查询参数，但不能含用户信息或 fragment。 |
+| `proxies[].enabled` | 运维手动开关，bool，默认 `true`。`false` 时 `/ocr/apistatus` 返回 `available:false`；不会拦截代理转发本身，只影响状态端点的报告。 |
 | `proxies[].headers` | 发往上游的固定请求头；值可以是 YAML 字面文本，也可以在字面文本中包含 `${ENV_NAME}` 插值。固定值在客户端头之后应用，因此同名固定值优先。 |
 
 账户密钥只从 `accounts[].secret` 读取，不进行环境变量插值。`${ENV_NAME}` 插值只发生在 `proxies[].headers` 的值中，且可与字面前后缀组合，例如 `Bearer ${UPSTREAM_API_KEY}`。固定头也可完全使用 YAML 字面值。由于 YAML 包含账户明文密钥，并可能包含固定凭据或其他敏感头值，必须始终将配置文件作为敏感文件保护。其他 YAML 字段不会插值。任何固定头引用的变量缺失或为空都会使启动失败。未知字段、无效版本、重复 ID、未知授权代理、无效 CIDR、时长、限制、前缀或 URL 也会在监听前使启动失败。
@@ -178,6 +180,30 @@ curl -i http://127.0.0.1:8080/healthz
 ```
 
 仅精确的 `GET /healthz` 返回 `200` 和 `ok`。它表示进程已完成启动并正在响应，不会探测上游，也不代表上游、外部网络或凭据可用。
+
+### 代理可用性状态
+
+```
+GET /{proxy_id}/apistatus?account=<ACCOUNT>&secret=<ACCOUNT_SECRET>
+```
+
+返回某个代理的运维开关状态。响应为 JSON：
+
+```json
+{"proxy":"ocr","available":true}
+```
+
+该端点复用与代理转发请求相同的认证、`allowed_proxies` 授权和 IP 锁链：调用方必须提供与该 proxy 配对的账户和密钥，账户必须被授权使用该 proxy ID，且必须通过该 `(account, proxy)` 的 IP 锁。未认证、未授权或 IP 锁冲突分别返回 `401`、`403`、`403 ip_locked`，与代理转发端点的语义一致。账户未获授权的 proxy ID 返回 `403`，不会泄露其可用性。
+
+`available` 的值只反映配置文件中 `proxies[].enabled` 的静态 bool，由服务端权威产出，请求侧没有任何字段能改变它。该值不代表上游实时可用性。`enabled` 为 `true`（默认）时 `available` 为 `true`；为 `false` 时 `available` 为 `false`。修改 `enabled` 需要编辑配置并重启。
+
+`proxy` 控制参数不应出现在该端点的查询字符串中；出现会被拒绝为 `400 bad_request`，因为 proxy ID 已经由路径段确定。
+
+调用示例（密钥不应进入 shell 历史，参见上文安全输入方式）：
+
+```bash
+curl 'http://127.0.0.1:38080/ocr/apistatus?account=test&secret=<ACCOUNT_SECRET>'
+```
 
 ### OCR 调用示例
 

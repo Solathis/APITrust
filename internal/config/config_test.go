@@ -66,6 +66,9 @@ func TestLoadValid(t *testing.T) {
 	if got := proxy.FixedHeaders()["Authorization"]; got != "Bearer upstream-secret" {
 		t.Fatalf("resolved header = %q", got)
 	}
+	if !proxy.Enabled() {
+		t.Fatal("proxy Enabled() = false, want default true when field omitted")
+	}
 	if strings.Contains(fmt.Sprintf("%v", cfg), "account-secret") || strings.Contains(fmt.Sprintf("%v", cfg), "upstream-secret") {
 		t.Fatal("ordinary config formatting disclosed a resolved secret")
 	}
@@ -169,6 +172,35 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadProxyEnabledFlag(t *testing.T) {
+	t.Run("explicit false", func(t *testing.T) {
+		yaml := strings.Replace(validYAML, `  - id: "primary"`, `  - id: "primary"
+    enabled: false`, 1)
+		t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
+		cfg, err := loadYAML(t, yaml)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		proxy, _ := cfg.Proxy("primary")
+		if proxy.Enabled() {
+			t.Fatal("Enabled() = true, want false")
+		}
+	})
+	t.Run("explicit true", func(t *testing.T) {
+		yaml := strings.Replace(validYAML, `  - id: "primary"`, `  - id: "primary"
+    enabled: true`, 1)
+		t.Setenv("TEST_UPSTREAM_KEY", "upstream-secret")
+		cfg, err := loadYAML(t, yaml)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		proxy, _ := cfg.Proxy("primary")
+		if !proxy.Enabled() {
+			t.Fatal("Enabled() = false, want true")
+		}
+	})
 }
 
 func TestLoadRejectsExplicitNulls(t *testing.T) {

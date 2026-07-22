@@ -75,6 +75,7 @@ type Account struct {
 type Proxy struct {
 	id      string
 	baseURL url.URL
+	enabled bool
 	headers map[string]string
 }
 
@@ -114,6 +115,7 @@ type diskAccount struct {
 type diskProxy struct {
 	ID      string            `yaml:"id"`
 	BaseURL string            `yaml:"base_url"`
+	Enabled *bool             `yaml:"enabled"`
 	Headers map[string]string `yaml:"headers"`
 }
 
@@ -297,7 +299,10 @@ func compileProxy(raw diskProxy) (Proxy, error) {
 	if u.User != nil || u.Fragment != "" {
 		return Proxy{}, errors.New("base_url must not contain user information or a fragment")
 	}
-	p := Proxy{id: raw.ID, baseURL: *u, headers: make(map[string]string, len(raw.Headers))}
+	p := Proxy{id: raw.ID, baseURL: *u, enabled: true, headers: make(map[string]string, len(raw.Headers))}
+	if raw.Enabled != nil {
+		p.enabled = *raw.Enabled
+	}
 	for name, template := range raw.Headers {
 		if !validHeaderName(name) {
 			return Proxy{}, fmt.Errorf("invalid fixed header name %q", name)
@@ -458,4 +463,5 @@ func (a Account) Allows(proxyID string) bool    { _, ok := a.allowed[proxyID]; r
 func (a Account) AllowedProxies() []string      { return append([]string(nil), a.allowedProxies...) }
 func (p Proxy) ID() string                      { return p.id }
 func (p Proxy) URL() *url.URL                   { result := p.baseURL; return &result }
+func (p Proxy) Enabled() bool                   { return p.enabled }
 func (p Proxy) FixedHeaders() map[string]string { return copyHeaders(p.headers) }
